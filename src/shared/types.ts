@@ -89,4 +89,4 @@ export interface Snapshot {
   image_dir: string;
 }
 
-export type Surface = "sticky" | "panel" | "settings" | "reminder" | "quick";
+export type Surface = "sticky" | "panel" | "settings" | "reminder" | "quick" | "calendar";

@@ -2,11 +2,16 @@
 //! 这里只做「装配」：初始化数据仓库、托盘、快捷键、提醒线程，并把全部命令和窗口事件接好。
 //! 具体实现分在 model / store / windows / tray / hotkey / reminder / images / commands 模块里。
 
+mod calendar;
+mod calendar_reminder;
 pub mod commands;
 pub mod hotkey;
 pub mod images;
 pub mod model;
 pub mod reminder;
+mod schedule_import;
+mod schedule_model;
+mod schedule_store;
 mod size_probe;
 pub mod startup;
 pub mod store;
@@ -29,6 +34,9 @@ pub const EVENT_NOTES_CHANGED: &str = "notes-changed";
 pub const EVENT_SETTINGS_CHANGED: &str = "settings-changed";
 pub const EVENT_REMINDER_DUE: &str = "reminder-due";
 pub const EVENT_NOTE_FOCUS: &str = "note-focus";
+pub const EVENT_CALENDAR_CHANGED: &str = "calendar-changed";
+pub const EVENT_SCHEDULE_IMPORTED: &str = "schedule-imported";
+pub const EVENT_CALENDAR_OPEN: &str = "calendar-open";
 
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static BOOT_LOG_PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
@@ -259,6 +267,8 @@ pub fn run() {
                 settings.first_run_done
             ));
             app.manage(store);
+            app.manage(schedule_store::ScheduleStore::from_appdata());
+            app.manage(windows::CalendarWindowState::default());
 
             if let Err(err) = tray::create(&handle) {
                 log_line(format!("托盘创建失败：{err}"));
@@ -278,6 +288,7 @@ pub fn run() {
                 hotkey::report_registration_failure(&handle, &err);
             }
             reminder::spawn(&handle);
+            calendar_reminder::spawn(&handle);
             // 吸边对齐的轮询线程：便签被拖动后静默 120ms 再吸附
             windows::spawn_snap_worker(&handle);
             // 面板常驻任务栏：任务栏里始终有「小梦备忘录」按钮可点，但窗口不弹出来
@@ -452,7 +463,18 @@ pub fn run() {
             commands::get_autostart,
             commands::set_autostart,
             commands::open_data_folder,
-            commands::quit_app
+            commands::quit_app,
+            commands::get_calendar,
+            commands::save_course,
+            commands::delete_course,
+            commands::import_schedule,
+            commands::save_calendar_event,
+            commands::delete_calendar_event,
+            commands::open_calendar_window,
+            commands::get_calendar_open_target,
+            commands::save_calendar_semester,
+            commands::set_course_cancellation,
+            commands::set_course_reminder_enabled,
         ])
         .build(tauri::generate_context!());
 

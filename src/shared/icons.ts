@@ -51,4 +51,6 @@ export const icons = {
   chevronLeft: wrap('<path d="M14.5 6 9 12l5.5 6"/>'),
   /** 右箭头（灯箱下一张） */
   chevronRight: wrap('<path d="M9.5 6 15 12l-5.5 6"/>'),
+  /** 日历（面板「更多」里打开月历 / 课表） */
+  calendar: wrap('<rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M3.5 9.5h17M8 3.5V7M16 3.5V7M8 13h2M14 13h2M8 16.5h2"/>'),
 } as const;

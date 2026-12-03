@@ -159,6 +159,7 @@ fn build_menu(app: &AppHandle) -> Result<Menu<Wry>, String> {
         .text("hide_all", "隐藏全部便签")
         .separator()
         .text("panel", "管理面板")
+        .text("calendar", "日历")
         .text("settings", "设置")
         .separator()
         .text("quit", "退出小梦备忘录")
@@ -245,6 +246,15 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
             "settings" => {
                 if let Err(err) = windows::open_settings(&app) {
                     log_line(format!("打开设置失败：{err}"));
+                }
+            }
+            "calendar" => {
+                if let Err(error) = windows::open_calendar(&app, None) {
+                    log_line(format!(
+                        "{} {}",
+                        error.message,
+                        error.detail.as_deref().unwrap_or("")
+                    ));
                 }
             }
             "quit" => {

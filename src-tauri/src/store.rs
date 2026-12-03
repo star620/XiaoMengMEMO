@@ -1772,7 +1772,7 @@ fn copy_measured(from: &Path, to: &Path) -> std::io::Result<u64> {
     result
 }
 
-fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let probe = crate::size_probe::write_begin(path);
     let result = write_atomic_unmeasured(path, data);
     crate::size_probe::write_end(probe, result.is_ok());

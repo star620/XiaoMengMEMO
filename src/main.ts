@@ -25,6 +25,7 @@ const surfaces: Record<Surface, () => Promise<SurfaceModule>> = {
   settings: () => import("./surfaces/settings"),
   reminder: () => import("./surfaces/reminder"),
   quick: () => import("./surfaces/quick"),
+  calendar: () => import("./surfaces/calendar"),
 };
 
 async function boot(): Promise<void> {

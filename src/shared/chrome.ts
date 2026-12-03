@@ -45,6 +45,8 @@ export interface ChromeOptions {
 export function mountChrome(root: HTMLElement, options: ChromeOptions): HTMLElement {
   const { surface } = options;
   const title = options.title ?? TITLES[surface];
+  const isPanel = surface === "panel";
+  const closeLabel = isPanel ? "收起面板到任务栏" : "关闭";
 
   root.classList.add("xm-shell");
   root.innerHTML =
@@ -53,7 +55,7 @@ export function mountChrome(root: HTMLElement, options: ChromeOptions): HTMLElem
     '<span class="xm-chrome__title">' + escapeHtml(title) + "</span>" +
     '<div class="xm-chrome__actions">' +
     '<button type="button" class="xm-winbtn xm-winbtn--min" data-act="min" aria-label="最小化" title="最小化"></button>' +
-    '<button type="button" class="xm-winbtn xm-winbtn--close" data-act="close" aria-label="关闭" title="关闭"></button>' +
+    '<button type="button" class="xm-winbtn xm-winbtn--close" data-act="close" aria-label="' + closeLabel + '" title="' + closeLabel + '"></button>' +
     "</div>" +
     "</header>" +
     '<div class="xm-chrome__body"></div>' +

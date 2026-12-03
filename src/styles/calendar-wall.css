@@ -1,0 +1,943 @@
+/* ==========================================================================
+   E · 便签墙（calendar-wall）
+   一周七列：课程是低饱和色卡，便签是贴在某一天的小纸条。
+   只负责本视图的布局与视觉；窗口纸底、通用按钮、课程/今日色令牌来自
+   calendar.css / paper.css / tokens.css。颜色尽量走 tokens，夜间主题自动跟随。
+   ========================================================================== */
+
+.xm-wall {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  padding: 0 16px 10px;
+  color: var(--xm-ink);
+  font-family: var(--xm-font-ui);
+}
+
+.xm-wall__card-menu {
+  width: 154px;
+}
+.xm-wall__card-menu .xm-pop__item:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+.xm-wall__card-menu .xm-pop__item:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* ==========================================================================
+   1. 顶部：周标题 / 日期范围 / 翻页 / 新建
+   ========================================================================== */
+
+.xm-wall__head {
+  box-sizing: border-box;
+  display: flex;
+  flex: 0 0 52px;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 0 2px;
+  border-bottom: 1px solid var(--xm-cal-line-soft);
+}
+
+.xm-wall__title {
+  flex: 0 0 auto;
+  font-family: var(--xm-font-hand);
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.04em;
+  color: var(--xm-ink-strong);
+  white-space: nowrap;
+}
+
+.xm-wall__range {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  padding-top: 5px;
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  color: var(--xm-ink-soft);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.xm-wall__actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.xm-wall__actions .xm-btn {
+  box-sizing: border-box;
+  height: 28px;
+  font-size: 12px;
+}
+
+.xm-wall__nav {
+  width: 28px;
+  min-width: 28px;
+  padding: 0;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.xm-wall__actions [data-act="today"] {
+  width: auto;
+  min-width: 30px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+.xm-wall__head-new {
+  padding: 0 13px;
+}
+
+/* ==========================================================================
+   2. 便签板：褐色板面 + 七列虚线
+   ========================================================================== */
+
+.xm-wall__grid {
+  position: relative;
+  box-sizing: border-box;
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+  min-height: 0;
+  min-width: 0;
+  margin-top: 12px;
+  padding: 10px 9px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--xm-ink) 22%, transparent);
+  border-radius: 8px;
+  background-color: var(--xm-sheet-b);
+  background-image:
+    linear-gradient(135deg, var(--xm-accent-soft), transparent 62%),
+    var(--xm-tex);
+  background-blend-mode: normal, soft-light;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.45),
+    inset 0 -14px 22px -20px rgba(90, 62, 16, 0.24),
+    0 8px 18px -14px var(--xm-shadow-deep);
+}
+
+/* 板面上的细格纹，像软木板压出来的纹路 */
+.xm-wall__grid::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background-image:
+    linear-gradient(rgba(120, 88, 20, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(120, 88, 20, 0.035) 1px, transparent 1px);
+  background-size: 22px 22px;
+  opacity: 0.7;
+  pointer-events: none;
+}
+
+.xm-wall__col {
+  position: relative;
+  z-index: 1;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  min-height: 0;
+  padding: 0 4px 4px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  border-right: 1px dashed color-mix(in srgb, var(--xm-ink) 18%, transparent);
+  border-radius: 6px;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--xm-ink) 20%, transparent) transparent;
+  transition: background-color 80ms ease-out, box-shadow 80ms ease-out;
+}
+
+.xm-wall__col:last-child {
+  border-right: 0;
+}
+
+.xm-wall__col::-webkit-scrollbar {
+  width: 4px;
+}
+
+.xm-wall__col::-webkit-scrollbar-thumb {
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--xm-ink) 18%, transparent);
+}
+
+.xm-wall__col::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* 今天：浅黄底 + 一圈琥珀细边；往上顶 4px 让日期表头和其他列对齐 */
+.xm-wall__col[data-today="1"] {
+  margin-top: -4px;
+  padding: 4px 4px 4px;
+  background: linear-gradient(180deg, var(--xm-cal-today), var(--xm-cal-today) 42%, transparent 94%);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--xm-accent) 30%, transparent);
+}
+
+.xm-wall__col[data-weekend="1"] .xm-wall__dow,
+.xm-wall__col[data-weekend="1"] .xm-wall__colhead b {
+  opacity: 0.62;
+}
+
+/* 整列都是落点，滚到下面也看得见轮廓。 */
+.xm-wall__col[data-drop="1"] {
+  box-shadow: inset 0 0 0 2px var(--xm-accent);
+  background-color: var(--xm-accent-soft);
+}
+
+/* ==========================================================================
+   3. 每列日期表头
+   ========================================================================== */
+
+.xm-wall__colhead {
+  box-sizing: border-box;
+  display: flex;
+  flex: 0 0 auto;
+  align-items: baseline;
+  gap: 5px;
+  margin: 0 -2px;
+  padding: 3px 4px 6px;
+  border-bottom: 1px solid var(--xm-cal-line);
+  border-radius: 4px 4px 0 0;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.xm-wall__colhead:hover {
+  background: var(--xm-cal-hover);
+}
+
+.xm-wall__colhead:focus-visible {
+  outline: 2px solid var(--xm-accent);
+  outline-offset: -2px;
+}
+
+.xm-wall__dow {
+  font-size: 10px;
+  line-height: 1.2;
+  letter-spacing: 0.12em;
+  color: var(--xm-ink-soft);
+  white-space: nowrap;
+}
+
+.xm-wall__colhead b {
+  margin-left: auto;
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--xm-ink);
+}
+
+.xm-wall__today-mark {
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--xm-accent-soft);
+  color: var(--xm-accent-ink);
+  font-size: 8.5px;
+  line-height: 1.35;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.xm-wall__col[data-today="1"] .xm-wall__colhead b {
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  color: #fff8e8;
+  background: linear-gradient(180deg, #dba044, #c9862f);
+  box-shadow: 0 1px 2px rgba(120, 80, 10, 0.25);
+}
+
+/* ==========================================================================
+   4. 课程色卡（按节次排好，左侧 3px 色条）
+   ========================================================================== */
+
+.xm-wall__courses {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.xm-wall__empty {
+  align-self: flex-start;
+  max-width: 100%;
+  margin: 2px 0;
+  padding: 5px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--xm-ink-soft);
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.xm-wall__col[data-today="1"] .xm-wall__empty,
+.xm-wall__col:hover .xm-wall__empty,
+.xm-wall__col:focus-within .xm-wall__empty {
+  opacity: 1;
+}
+
+.xm-wall__empty:hover {
+  background: var(--xm-cal-hover);
+}
+
+.xm-wall__empty:focus-visible {
+  outline: 2px solid var(--xm-accent);
+  outline-offset: -2px;
+}
+
+.xm-course-card {
+  position: relative;
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 6px 7px 5px;
+  overflow: hidden;
+  border-left: 3px solid var(--xm-card-line, #6f8fae);
+  border-radius: 3px;
+  background:
+    linear-gradient(155deg, var(--xm-card-tint, rgba(111, 143, 174, 0.18)), transparent 76%),
+    var(--xm-sheet-a);
+  box-shadow:
+    0 1px 2px rgba(80, 55, 15, 0.1),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  transform: rotate(var(--xm-card-rot, 0deg));
+  transition: transform 0.14s ease, box-shadow 0.14s ease;
+}
+
+.xm-course-card:nth-child(odd) {
+  --xm-card-rot: -0.2deg;
+}
+
+.xm-course-card:nth-child(even) {
+  --xm-card-rot: 0.2deg;
+}
+
+.xm-course-card:hover {
+  transform: rotate(var(--xm-card-rot, 0deg)) translateY(-1px);
+  box-shadow:
+    0 4px 9px -5px var(--xm-shadow-deep),
+    inset 0 1px 0 rgba(255, 255, 255, 0.3);
+}
+
+.xm-course-card[data-color="blue"] {
+  --xm-card-line: #6f8fae;
+  --xm-card-tint: rgba(111, 143, 174, 0.18);
+}
+
+.xm-course-card[data-color="pink"] {
+  --xm-card-line: #bd8795;
+  --xm-card-tint: rgba(189, 135, 149, 0.18);
+}
+
+.xm-course-card[data-color="green"] {
+  --xm-card-line: #7d9974;
+  --xm-card-tint: rgba(125, 153, 116, 0.18);
+}
+
+.xm-course-card[data-color="orange"] {
+  --xm-card-line: #c19042;
+  --xm-card-tint: rgba(193, 144, 66, 0.18);
+}
+
+.xm-course-card[data-color="purple"] {
+  --xm-card-line: #9785b1;
+  --xm-card-tint: rgba(151, 133, 177, 0.18);
+}
+
+.xm-course-card[data-color="teal"] {
+  --xm-card-line: #6f9994;
+  --xm-card-tint: rgba(111, 153, 148, 0.18);
+}
+
+.xm-course-card__time {
+  overflow: hidden;
+  color: var(--xm-ink-soft);
+  font-size: 9px;
+  line-height: 1.15;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.xm-course-card__name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  margin-top: 2px;
+  overflow: hidden;
+  color: var(--xm-ink-strong);
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.3;
+  word-break: break-word;
+}
+
+.xm-course-card__meta {
+  margin-top: 2px;
+  overflow: hidden;
+  color: var(--xm-ink-soft);
+  font-size: 9px;
+  line-height: 1.25;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* ==========================================================================
+   5. 便签小纸条：黄 / 粉 / 薄荷 / 天蓝 / 薰衣草 / 玫瑰
+   ========================================================================== */
+
+.xm-wall__notes {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 3px 2px 5px;
+  border-bottom: 1px dashed var(--xm-cal-line);
+}
+
+.xm-wall__notes-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0 0 2px;
+  color: var(--xm-ink-soft);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.xm-wall__notes-title::before {
+  content: "";
+  box-sizing: border-box;
+  width: 9px;
+  height: 10px;
+  border: 1px solid currentColor;
+  border-radius: 2px 2px 4px 2px;
+}
+
+.xm-note-sticker {
+  position: relative;
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 7px 7px 5px;
+  border: 1px solid color-mix(in srgb, var(--note-ink, #5b4310) 32%, transparent);
+  border-radius: 2px;
+  background: linear-gradient(160deg, var(--note-a, #fff4b8), var(--note-b, #ffe58a));
+  box-shadow: 0 4px 8px -5px var(--xm-shadow-deep);
+  color: var(--note-ink, #5b4310);
+  cursor: grab;
+  transform: rotate(var(--note-rot, -1.6deg));
+  transition: transform 100ms ease-out, box-shadow 100ms ease-out;
+  user-select: none;
+  outline: none;
+}
+
+/* 交替歪向另一边，像随手贴上去的 */
+.xm-wall__notes .xm-note-sticker:nth-of-type(even) {
+  --note-rot: 1.3deg;
+}
+
+/* 胶带 */
+.xm-note-sticker::before {
+  content: "";
+  position: absolute;
+  top: -5px;
+  left: 15%;
+  width: 26px;
+  height: 9px;
+  background: rgba(224, 202, 155, 0.66);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32);
+  transform: rotate(-3deg);
+  opacity: 0.85;
+}
+
+/* 右下角折起的小角 */
+.xm-note-sticker::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  border-style: solid;
+  border-width: 0 0 9px 9px;
+  border-color: transparent transparent var(--note-fold, rgba(150, 110, 30, 0.18)) transparent;
+}
+
+.xm-note-sticker:hover {
+  transform: rotate(var(--note-rot, -1.6deg)) translateY(-1px);
+  box-shadow: 0 7px 14px -6px var(--xm-shadow-deep);
+}
+
+.xm-note-sticker:focus-visible {
+  outline: 2px solid var(--xm-accent);
+  outline-offset: 2px;
+}
+
+.xm-note-sticker.is-dragging {
+  opacity: 0.42;
+  cursor: grabbing;
+}
+
+.xm-note-sticker.is-placed {
+  animation: xm-cal-content-in 100ms ease-out;
+}
+
+.xm-wall.is-dragging .xm-note-sticker,
+.xm-wall.is-dragging .xm-wall__tray-item {
+  cursor: grabbing;
+}
+
+.xm-note-sticker__text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  font-size: 10.5px;
+  line-height: 1.42;
+  word-break: break-word;
+}
+
+/* 有备注时：标题 1 行 + 备注 1 行，加起来还是两行正文 */
+.xm-note-sticker[data-has-note="1"] .xm-note-sticker__text {
+  -webkit-line-clamp: 1;
+  line-clamp: 1;
+}
+
+.xm-note-sticker__note {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+  line-clamp: 1;
+  margin-top: 2px;
+  overflow: hidden;
+  color: var(--note-meta, rgba(91, 67, 16, 0.68));
+  font-size: 9.5px;
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.xm-note-sticker__meta {
+  margin-top: 4px;
+  overflow: hidden;
+  color: var(--note-meta, rgba(91, 67, 16, 0.68));
+  font-size: 8.5px;
+  line-height: 1.2;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* ---- 六种纸色 ---- */
+.xm-note-sticker[data-color="yellow"] {
+  --note-a: #fff6c0;
+  --note-b: #ffe58a;
+  --note-ink: #5b4310;
+  --note-meta: rgba(91, 67, 16, 0.66);
+}
+
+.xm-note-sticker[data-color="pink"] {
+  --note-a: #ffece6;
+  --note-b: #ffd8cd;
+  --note-ink: #6b3b2e;
+  --note-meta: rgba(107, 59, 46, 0.64);
+}
+
+.xm-note-sticker[data-color="mint"] {
+  --note-a: #eef9e8;
+  --note-b: #d8efcb;
+  --note-ink: #33502f;
+  --note-meta: rgba(51, 80, 47, 0.62);
+}
+
+.xm-note-sticker[data-color="sky"] {
+  --note-a: #eef7ff;
+  --note-b: #d3e8fb;
+  --note-ink: #2c4258;
+  --note-meta: rgba(44, 66, 88, 0.62);
+}
+
+.xm-note-sticker[data-color="lavender"] {
+  --note-a: #f6f0ff;
+  --note-b: #e4d7fb;
+  --note-ink: #463256;
+  --note-meta: rgba(70, 50, 86, 0.62);
+}
+
+.xm-note-sticker[data-color="rose"] {
+  --note-a: #ffeff3;
+  --note-b: #ffd7e0;
+  --note-ink: #5a2c37;
+  --note-meta: rgba(90, 44, 55, 0.62);
+}
+
+/* ==========================================================================
+   6. 底部便签托盘：本周之外的便签暂存在这里，可拖进某一列
+   ========================================================================== */
+
+.xm-wall__tray {
+  box-sizing: border-box;
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 52px;
+  margin-top: 10px;
+  padding: 6px 10px;
+  border: 1px solid color-mix(in srgb, var(--xm-ink) 20%, transparent);
+  border-radius: 8px;
+  background: var(--xm-paper-back);
+  box-shadow: 0 7px 16px -12px var(--xm-shadow-deep);
+}
+
+.xm-wall__tray-label {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  color: var(--xm-ink-soft);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+
+.xm-wall__tray-label::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--xm-accent);
+  opacity: 0.7;
+}
+
+.xm-wall__tray-list {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--xm-cal-line) transparent;
+}
+
+.xm-wall__tray-list[data-expanded="true"] {
+  flex-wrap: wrap;
+  max-height: 96px;
+  overflow-y: auto;
+}
+
+.xm-wall__tray-more {
+  flex: 0 0 auto;
+  color: var(--xm-ink-soft);
+  font-size: 11px;
+}
+
+.xm-wall__tray-item {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  height: 26px;
+  max-width: 172px;
+  padding: 0 9px;
+  border: 1px solid var(--xm-cal-line);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--xm-ink) 6%, transparent);
+  font: inherit;
+  font-size: 10px;
+  color: var(--xm-ink-soft);
+  white-space: nowrap;
+  cursor: grab;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.xm-wall__tray-item:hover {
+  border-color: color-mix(in srgb, var(--xm-accent) 46%, transparent);
+  background: var(--xm-accent-soft);
+  color: var(--xm-ink);
+}
+
+.xm-wall__tray-item:focus-visible {
+  outline: 2px solid var(--xm-accent);
+  outline-offset: 2px;
+}
+
+.xm-wall__tray-item.is-dragging {
+  opacity: 0.42;
+  cursor: grabbing;
+}
+
+.xm-wall__tray-item::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 2px;
+  background: var(--xm-note-dot, #d9a92c);
+}
+
+.xm-wall__tray-item[data-color="pink"] {
+  --xm-note-dot: #d98fa0;
+}
+
+.xm-wall__tray-item[data-color="mint"] {
+  --xm-note-dot: #7faa74;
+}
+
+.xm-wall__tray-item[data-color="sky"] {
+  --xm-note-dot: #6b9fd0;
+}
+
+.xm-wall__tray-item[data-color="lavender"] {
+  --xm-note-dot: #9878c6;
+}
+
+.xm-wall__tray-item[data-color="rose"] {
+  --xm-note-dot: #c47a6a;
+}
+
+.xm-wall__tray-date {
+  flex: 0 0 auto;
+  color: var(--xm-ink-faint);
+  font-size: 9px;
+  letter-spacing: 0.02em;
+}
+
+.xm-wall__tray-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ==========================================================================
+   7. 窄窗：七列一起横向压缩，绝不溢出窗口
+   ========================================================================== */
+
+@media (max-width: 880px) {
+  .xm-wall {
+    padding: 0 12px 8px;
+  }
+
+  .xm-wall__head {
+    flex-basis: 46px;
+    gap: 8px;
+  }
+
+  .xm-wall__title {
+    font-size: 20px;
+  }
+
+  .xm-wall__range {
+    font-size: 10px;
+  }
+
+  .xm-wall__actions {
+    gap: 4px;
+  }
+
+  .xm-wall__actions .xm-btn {
+    height: 26px;
+  }
+
+  .xm-wall__nav {
+    width: 26px;
+    min-width: 26px;
+  }
+
+  .xm-wall__head-new {
+    padding: 0 10px;
+  }
+
+  .xm-wall__grid {
+    gap: 4px;
+    margin-top: 8px;
+    padding: 8px 6px;
+  }
+
+  .xm-wall__col {
+    gap: 5px;
+    padding: 0 3px 3px;
+  }
+
+  .xm-wall__col[data-today="1"] {
+    padding: 3px 3px 3px;
+  }
+
+  .xm-course-card {
+    padding: 5px 5px 4px;
+    border-left-width: 2.5px;
+  }
+
+  .xm-course-card__name {
+    font-size: 10.5px;
+  }
+
+  .xm-note-sticker {
+    padding: 7px 6px 5px;
+  }
+
+  .xm-note-sticker__text {
+    font-size: 10px;
+  }
+
+  .xm-wall__tray {
+    gap: 8px;
+    margin-top: 8px;
+    min-height: 46px;
+    padding: 4px 8px;
+  }
+}
+
+@media (max-width: 640px) {
+  .xm-wall {
+    padding: 0 10px 6px;
+  }
+
+  .xm-wall__head {
+    flex-basis: 40px;
+    gap: 6px;
+    padding: 0;
+  }
+
+  .xm-wall__title {
+    font-size: 17px;
+  }
+
+  .xm-wall__range {
+    display: none;
+  }
+
+  .xm-wall__grid {
+    gap: 2px;
+    margin-top: 6px;
+    padding: 6px 4px;
+  }
+
+  .xm-wall__col {
+    gap: 4px;
+    padding: 0 2px 2px;
+  }
+
+  .xm-wall__colhead {
+    gap: 2px;
+    padding: 2px 2px 4px;
+  }
+
+  .xm-wall__dow {
+    font-size: 9px;
+    letter-spacing: 0.04em;
+  }
+
+  .xm-wall__colhead b {
+    font-size: 14px;
+  }
+
+  .xm-wall__col[data-today="1"] .xm-wall__colhead b {
+    width: 18px;
+    height: 18px;
+    font-size: 12px;
+  }
+
+  .xm-wall__today-mark {
+    display: none;
+  }
+
+  .xm-wall__courses {
+    gap: 4px;
+  }
+
+  .xm-course-card {
+    padding: 4px 4px 3px;
+    border-left-width: 2px;
+  }
+
+  .xm-course-card__time {
+    font-size: 8px;
+  }
+
+  .xm-course-card__name {
+    font-size: 9.5px;
+    line-height: 1.25;
+  }
+
+  .xm-course-card__meta {
+    display: none;
+  }
+
+  .xm-wall__notes {
+    gap: 6px;
+  }
+
+  .xm-note-sticker {
+    padding: 6px 5px 4px;
+  }
+
+  .xm-note-sticker__text {
+    font-size: 9px;
+    line-height: 1.35;
+  }
+
+  .xm-note-sticker__note {
+    font-size: 8.5px;
+  }
+
+  .xm-note-sticker__meta {
+    margin-top: 3px;
+    font-size: 7.5px;
+  }
+
+  .xm-note-sticker::before {
+    left: 10%;
+    width: 20px;
+    height: 7px;
+  }
+
+  .xm-wall__tray {
+    min-height: 42px;
+    gap: 6px;
+    margin-top: 6px;
+    padding: 4px 6px;
+  }
+
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xm-wall *,
+  .xm-wall *::before {
+    animation: none;
+    transition: none;
+  }
+
+  .xm-wall .xm-course-card,
+  .xm-wall .xm-note-sticker,
+  .xm-wall .xm-note-sticker::before {
+    transform: none;
+  }
+}

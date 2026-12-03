@@ -6,10 +6,16 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window};
+use tauri::{
+    AppHandle, Emitter, EventTarget, LogicalSize, Manager, Monitor, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, Window,
+};
 
 use crate::log_line;
 use crate::model::{self, Note, WindowState};
+use crate::schedule_model::{
+    CalendarDate, CalendarError, CalendarOpen, CalendarTarget, ErrorCode, MAX_SAFE_INTEGER,
+};
 use crate::store::Store;
 
 /// 便签窗口标签前缀：note-{id}
@@ -30,6 +36,7 @@ const MIN_NOTE_HEIGHT: f64 = 56.0;
 pub const PANEL_LABEL: &str = "panel";
 pub const SETTINGS_LABEL: &str = "settings";
 pub const REMINDER_LABEL: &str = "reminder";
+pub const CALENDAR_LABEL: &str = "calendar";
 /// 快速记录浮层窗口标签
 pub const QUICK_LABEL: &str = "quick";
 /// 管理面板默认大小：用户主动打开与启动驻留任务栏共用同一套尺寸，避免两处写不一致
@@ -1040,6 +1047,163 @@ fn build_aux(
     Ok(window)
 }
 
+#[derive(Default)]
+pub struct CalendarWindowState {
+    opening: Mutex<()>,
+    intent: Mutex<CalendarIntent>,
+}
+
+#[derive(Default)]
+struct CalendarIntent {
+    request_id: u64,
+    target: Option<CalendarOpen>,
+}
+
+pub fn calendar_open_target(app: &AppHandle) -> Result<Option<CalendarOpen>, CalendarError> {
+    Ok(app
+        .state::<CalendarWindowState>()
+        .intent
+        .lock()
+        .map_err(window_state_error)?
+        .target
+        .clone())
+}
+
+/// 从异步命令的工作线程或托盘线程调用，建窗期间也允许 WebView 补读打开意图。
+pub fn open_calendar(
+    app: &AppHandle,
+    target: Option<CalendarTarget>,
+) -> Result<CalendarOpen, CalendarError> {
+    let state = app.state::<CalendarWindowState>();
+    let _opening = state.opening.lock().map_err(window_state_error)?;
+    let target = target.unwrap_or_default();
+    let (payload, previous) = {
+        let mut intent = state.intent.lock().map_err(window_state_error)?;
+        let request_id = intent
+            .request_id
+            .checked_add(1)
+            .filter(|value| *value <= MAX_SAFE_INTEGER)
+            .ok_or_else(|| {
+                CalendarError::new(
+                    ErrorCode::Window,
+                    "日历窗口请求编号已用尽，请重新启动应用。",
+                )
+            })?;
+        intent.request_id = request_id;
+        let payload = CalendarOpen {
+            label: CALENDAR_LABEL,
+            request_id,
+            view: target.view,
+            date: target.date.unwrap_or_else(CalendarDate::today),
+        };
+        let previous = intent.target.replace(payload.clone());
+        (payload, previous)
+    };
+
+    let window = show_calendar(app);
+    if let Err(error) = window {
+        state.intent.lock().map_err(window_state_error)?.target = previous;
+        return Err(CalendarError::new(ErrorCode::Window, "无法打开日历窗口。").with_detail(error));
+    }
+    if let Err(error) = app.emit_to(
+        EventTarget::webview_window(CALENDAR_LABEL),
+        crate::EVENT_CALENDAR_OPEN,
+        &payload,
+    ) {
+        log_line(format!("派发日历打开目标失败：{error}"));
+    }
+    Ok(payload)
+}
+
+/// 日历默认按 1080×760 设计；在 150% 缩放或小屏上要按工作区收一收，
+/// 否则窗口底部的新建/保存会被任务栏或屏幕边缘裁掉。
+fn calendar_window_size(monitor: Option<&Monitor>) -> (f64, f64) {
+    const DEFAULT_WIDTH: f64 = 1080.0;
+    const DEFAULT_HEIGHT: f64 = 760.0;
+    const EDGE: f64 = 24.0;
+    let Some(monitor) = monitor else {
+        return (DEFAULT_WIDTH, DEFAULT_HEIGHT);
+    };
+    let scale = if monitor.scale_factor() > 0.0 {
+        monitor.scale_factor()
+    } else {
+        1.0
+    };
+    let area = monitor.work_area().size;
+    let width = (area.width as f64 / scale - EDGE).max(560.0);
+    let height = (area.height as f64 / scale - EDGE).max(420.0);
+    (DEFAULT_WIDTH.min(width), DEFAULT_HEIGHT.min(height))
+}
+
+fn show_calendar(app: &AppHandle) -> tauri::Result<()> {
+    let window = match app.get_webview_window(CALENDAR_LABEL) {
+        Some(window) => window,
+        None => {
+            let primary = app.primary_monitor().ok().flatten();
+            let (width, height) = calendar_window_size(primary.as_ref());
+            WebviewWindowBuilder::new(
+                app,
+                CALENDAR_LABEL,
+                WebviewUrl::App("index.html?surface=calendar".into()),
+            )
+        .title("小梦备忘录 · 日历")
+        .inner_size(width, height)
+        .center()
+        // 和面板/设置一致的无边框圆角纸窗：系统标题栏会与页内的「小梦备忘录 · 日历」
+        // 重复一条，视觉上像贴了两层标签。拖动、最小化、关闭都由页内顶栏自绘。
+        // 日历是固定版面，不提供缩放/最大化，避免月历和日程被拉变形。
+        .decorations(false)
+        .transparent(true)
+        // 无边框窗口开原生阴影会在纸面外留一圈透明边，影子交给前端 CSS。
+        .shadow(false)
+        .resizable(false)
+        .maximizable(false)
+        .visible(false)
+        .additional_browser_args(WEBVIEW_ARGS)
+        .build()?
+        }
+    };
+    // 已存在的窗口也按当前显示器工作区收一下，分辨率/缩放在运行中改变时不会留半截在屏幕外。
+    if let Ok(Some(monitor)) = window.current_monitor() {
+        let (width, height) = calendar_window_size(Some(&monitor));
+        let _ = window.set_size(LogicalSize::new(width, height));
+    }
+    if window.is_minimized()? {
+        window.unminimize()?;
+    }
+    window.show()?;
+    raise_to_front(&window, false);
+    force_repaint(&window);
+    Ok(())
+}
+
+fn window_state_error<T>(_: std::sync::PoisonError<T>) -> CalendarError {
+    CalendarError::new(ErrorCode::Window, "日历窗口状态暂不可用，请重新启动应用。")
+}
+
+/// 正在创建中的面板/设置标签。
+///
+/// open_aux 由 async 命令调用：用户连点设置时，多个调用会同时走到这里，
+/// 都查到“窗口不存在”，于是各自 build 一个同标题窗口。桌面上会叠出好几张
+/// 一模一样的设置纸——关掉最上面一张，下面那张看起来就像“又弹出来了”；
+/// 拖动时也会因为底下还有一张同位置的窗口而像“拖不动”。
+/// 这里按标签占位，同一个标签同一时间只允许一个创建流程；后来的快速返回，
+/// 等第一张建好后，下一次点击会走“已存在”分支直接复用。
+fn opening_labels() -> &'static Mutex<HashSet<String>> {
+    static OPENING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    OPENING.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct OpeningGuard(String);
+
+impl Drop for OpeningGuard {
+    fn drop(&mut self) {
+        if let Ok(mut labels) = opening_labels().lock() {
+            labels.remove(&self.0);
+        }
+    }
+}
+
 /// 面板 / 设置：单例无边框透明纸窗，已存在就显示并聚焦
 /// （圆角、纸边和关闭/最小化按钮由前端自绘；拖动区由前端补 data-tauri-drag-region）
 fn open_aux(
@@ -1049,6 +1213,15 @@ fn open_aux(
     width: f64,
     height: f64,
 ) -> Result<WebviewWindow, String> {
+    let _opening = {
+        let mut opening = opening_labels()
+            .lock()
+            .map_err(|_| "窗口状态暂不可用，请重新启动应用。".to_string())?;
+        if !opening.insert(label.to_string()) {
+            return Err("窗口正在打开，请稍候。".to_string());
+        }
+        OpeningGuard(label.to_string())
+    };
     if let Some(window) = app.get_webview_window(label) {
         // 最小化过的窗口只 show() 是回不来的（HWND 仍 iconic），必须 unminimize 再显示；
         // 再 raise 一次，避免它只是"显示"了却还压在别的窗口后面。

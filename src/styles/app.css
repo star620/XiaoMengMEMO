@@ -515,3 +515,32 @@ textarea,
   width: 100%;
   min-width: 0;
 }
+
+.xm-ctx [data-ctx-act="schedule"][hidden] {
+  display: none;
+}
+.xm-schedule-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(35, 27, 14, 0.13);
+}
+.xm-schedule {
+  position: fixed;
+  right: auto;
+  width: 236px;
+  max-height: calc(100vh - 72px);
+  outline: none;
+}
+.xm-schedule .xm-field {
+  width: 100%;
+}
+.xm-schedule__hint {
+  margin: 8px 0 4px;
+}
+.xm-panel:has(.xm-schedule-layer:not([hidden])) > .xm-toast {
+  z-index: 61;
+  max-width: calc(100vw - 40px);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

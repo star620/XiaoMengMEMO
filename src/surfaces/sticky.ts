@@ -72,6 +72,8 @@ export async function mount(root: HTMLElement, ctx: { noteId: string }): Promise
     reveal: !!note.reveal,
   };
   let dirty = false;
+// 正在写盘的那次保存：关闭窗口时必须等它落地，否则 Ctrl+S 后立刻关窗会把新便签丢掉
+let currentSave: Promise<void> | null = null;
   /** 忽略较早的异步响应，防止连点时把最新选择改回去。 */
   let collapseRequest = 0;
   let sizeRequest = 0;
@@ -351,7 +353,7 @@ export async function mount(root: HTMLElement, ctx: { noteId: string }): Promise
     draft.title = titleInput.value;
   }
 
-  async function saveNote(showToast = true): Promise<void> {
+  async function saveNoteInner(showToast = true): Promise<void> {
     scheduleSave.cancel();
     if (!dirty) return;
     // 上一次保存还在飞行中：先记下"还要再存一次"，等它结束立刻补写。
@@ -398,6 +400,35 @@ export async function mount(root: HTMLElement, ctx: { noteId: string }): Promise
         retryAfterSave = false;
         void saveNote(false);
       }
+    }
+  }
+
+  /**
+   * 保存并返回这次写盘的 Promise。
+   * 已有保存在飞时只标记补写，并把那次 Promise 交回去：关闭窗口要等它落地。
+   */
+  function saveNote(showToast = true): Promise<void> {
+    if (saving) {
+      retryAfterSave = true;
+      return currentSave ?? Promise.resolve();
+    }
+    const task = saveNoteInner(showToast).finally(() => {
+      if (currentSave === task) currentSave = null;
+    });
+    currentSave = task;
+    return task;
+  }
+
+  /** 关窗/隐藏前的收尾：先等飞行中的保存，再把还没写盘的改动补完。 */
+  async function flushBeforeClose(): Promise<void> {
+    // 保存失败时 dirty 会一直是 true；最多补 8 次，避免关窗卡死。
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      if (saving && currentSave) {
+        await currentSave;
+        continue;
+      }
+      if (!dirty && !retryAfterSave) return;
+      await saveNote(false);
     }
   }
 
@@ -2265,16 +2296,21 @@ export async function mount(root: HTMLElement, ctx: { noteId: string }): Promise
     void api.saveWindowState(draft.id, state);
   });
 
-  // 关闭窗口前确保内容落库（Tauri 会先拦下 close，存完再关）
+  // 关闭窗口前确保内容落库（Tauri 会先拦下 close，存完再关）。
+  // 关键：Ctrl+S 会把 dirty 立刻置为 false、但写盘还在飞；只判断 dirty 会放行关窗，
+  // 新便签就可能在 IPC 返回前被销毁（用户 m16575）。这里改成等 currentSave 落地。
   if (isTauri()) {
     void (async () => {
       const { getCurrentWindow } = await import("@tauri-apps/api/window");
       const win = getCurrentWindow();
+      let closing = false;
       await win.onCloseRequested(async (event) => {
+        if (closing) return;
         if (draft.kind === "vault" && vaultEditingId) commitVaultEdit();
-        if (!dirty) return;
+        if (!dirty && !saving && !retryAfterSave) return;
         event.preventDefault();
-        await saveNote(false);
+        await flushBeforeClose();
+        closing = true;
         await win.close();
       });
     })();

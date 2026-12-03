@@ -10,12 +10,20 @@
  * 清空要二次确认。删除某张便签后，这里会显示 5 秒的「已删除 · 撤销」。
  */
 import { api } from "../shared/api";
+import {
+  calendarErrorMessage,
+  isCalendarRevisionConflict,
+  loadCalendar,
+  openCalendarWindow,
+  saveCalendarEvent,
+} from "../shared/calendar-api";
+import { addDays, CALENDAR_EVENT_NOTE_LIMIT, toYmd } from "../shared/calendar";
 import type { NoteVersion, NoteVersionDetail } from "../shared/api";
 import { mountChrome } from "../shared/chrome";
-import { debounce } from "../shared/dom";
+import { debounce, placePop } from "../shared/dom";
 import { icons } from "../shared/icons";
 import { subscribe } from "../shared/events";
-import { NOTE_COLORS, colorLabel } from "../shared/colors";
+import { NOTE_COLORS, colorLabel, normalizeNoteColor } from "../shared/colors";
 import type { NoteColor } from "../shared/colors";
 import { hideCurrent } from "../shared/window";
 import { copyText } from "../shared/clipboard";
@@ -115,7 +123,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     '<button class="xm-btn xm-btn--ghost" type="button" data-act="history-back">返回</button>' +
     "</div>" +
     '<header class="xm-panel__head">' +
-    '<input class="xm-search" type="search" placeholder="搜索便签… 支持拼音首字母" title="Ctrl + F" aria-label="搜索便签，支持拼音首字母" />' +
+    '<input class="xm-search" type="search" placeholder="搜索便签或拼音…" title="Ctrl + F" aria-label="搜索便签或拼音首字母" />' +
     "</header>" +
     '<div class="xm-panel__actions" data-more="0" data-open="0" data-on="0">' +
     '<button class="xm-btn xm-btn--primary" type="button" data-act="new-memo">' + icons.plus + " 备忘</button>" +
@@ -135,6 +143,8 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     icons.plus + " 随身笔记</button>" +
     '<button class="xm-btn" type="button" data-act="from-clipboard" ' +
     'title="把剪贴板里的文字变成一条备忘" aria-label="从剪贴板新建备忘">' + icons.clipboard + " 粘贴</button>" +
+    '<button class="xm-btn" type="button" data-act="calendar" title="打开日历 / 课表（月历 + 便签墙）">' +
+    icons.calendar + " 日历</button>" +
     // 多选（task-48）：点一下进入批量模式，卡片左侧出现勾选圆点
     '<button class="xm-btn xm-btn--icon" type="button" data-act="select" title="多选" aria-label="多选" aria-pressed="false">' + icons.select + "</button>" +
     '<button class="xm-btn xm-btn--icon" type="button" data-act="trash" title="回收站" aria-label="回收站">' + icons.trash + "</button>" +
@@ -205,7 +215,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     "</div>" +
     "</div>" +
     "</div>" +
-    '<div class="xm-toast" data-show="0"></div>' +
+    '<div class="xm-toast" role="status" data-show="0"></div>' +
     // 卡片右键菜单（task-48）：和便签菜单同一套纸感弹层 .xm-pop；fixed 定位跟着光标走
     '<div class="xm-pop xm-pop--menu xm-ctx" role="menu" hidden>' +
     '<button class="xm-pop__item" type="button" role="menuitem" data-ctx-act="open">打开</button>' +
@@ -221,6 +231,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     '<div class="xm-pop__sep"></div>' +
     '<button class="xm-pop__item" type="button" role="menuitem" data-ctx-act="copy">复制正文</button>' +
     '<button class="xm-pop__item" type="button" role="menuitem" data-ctx-act="remind">设置提醒</button>' +
+    '<button class="xm-pop__item" type="button" role="menuitem" data-ctx-act="schedule" hidden>安排到日历…</button>' +
     '<div class="xm-pop__sep"></div>' +
     '<button class="xm-pop__item" type="button" role="menuitem" data-ctx-act="delete">删除</button>' +
     '<button class="xm-pop__item" type="button" role="menuitem" data-ctx-act="export">导出 Markdown</button>' +
@@ -239,6 +250,21 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     '<button class="xm-btn" type="button" data-remind-act="clear">清除</button>' +
     "</div>" +
     "</div>" +
+    '<div class="xm-schedule-layer" hidden>' +
+    '<form class="xm-pop xm-schedule" role="dialog" aria-modal="true" aria-labelledby="xm-schedule-title" ' +
+    'aria-describedby="xm-schedule-hint" tabindex="-1" novalidate hidden>' +
+    '<div class="xm-pop__label" id="xm-schedule-title">安排到哪一天？</div>' +
+    '<div class="xm-pop__quick">' +
+    '<button class="xm-btn xm-btn--ghost" type="button" data-schedule-day="0">今天</button>' +
+    '<button class="xm-btn xm-btn--ghost" type="button" data-schedule-day="1">明天</button>' +
+    "</div>" +
+    '<div class="xm-pop__row"><input class="xm-field" type="date" aria-label="安排日期" ' +
+    'min="0001-01-01" max="9999-12-31" required /></div>' +
+    '<p class="xm-pop__label xm-schedule__hint" id="xm-schedule-hint">复制为独立的日历便签，原便签保留。</p>' +
+    '<div class="xm-pop__row">' +
+    '<button class="xm-btn xm-btn--primary" type="submit">安排</button>' +
+    '<button class="xm-btn" type="button" data-schedule-cancel>取消</button>' +
+    "</div></form></div>" +
     "</section>";
 
   const headEl = body.querySelector<HTMLElement>(".xm-panel__head")!;
@@ -254,6 +280,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   const todoBtn = body.querySelector<HTMLButtonElement>('[data-act="new-todo"]')!;
   const vaultBtn = body.querySelector<HTMLButtonElement>('[data-act="new-vault"]')!;
   const clipboardBtn = body.querySelector<HTMLButtonElement>('[data-act="from-clipboard"]')!;
+  const calendarBtn = body.querySelector<HTMLButtonElement>('[data-act="calendar"]')!;
   const trashBtn = body.querySelector<HTMLButtonElement>('[data-act="trash"]')!;
   const settingsBtn = body.querySelector<HTMLButtonElement>('[data-act="settings"]')!;
   // 「更多」折叠组（task-50）：次要动作默认收起，回收站条数挪到这颗按钮上当角标
@@ -272,9 +299,15 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   const ctxPinItem = ctxEl.querySelector<HTMLElement>('[data-ctx-act="pin"]')!;
   const ctxOpenItem = ctxEl.querySelector<HTMLElement>('[data-ctx-act="open"]')!;
   const ctxRemindItem = ctxEl.querySelector<HTMLElement>('[data-ctx-act="remind"]')!;
+  const ctxScheduleItem = ctxEl.querySelector<HTMLButtonElement>('[data-ctx-act="schedule"]')!;
   const ctxColorsEl = ctxEl.querySelector<HTMLElement>(".xm-ctx__colors")!;
   const remindEl = body.querySelector<HTMLElement>(".xm-remind")!;
   const remindField = remindEl.querySelector<HTMLInputElement>(".xm-field")!;
+  const scheduleLayer = body.querySelector<HTMLElement>(".xm-schedule-layer")!;
+  const scheduleForm = scheduleLayer.querySelector<HTMLFormElement>(".xm-schedule")!;
+  const scheduleField = scheduleForm.querySelector<HTMLInputElement>('input[type="date"]')!;
+  const scheduleSubmit = scheduleForm.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+  const scheduleControls = [...scheduleForm.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input")];
   const versionEl = body.querySelector<HTMLElement>(".xm-version")!;
   const versionTimeEl = versionEl.querySelector<HTMLElement>(".xm-version__time")!;
   const versionCharsEl = versionEl.querySelector<HTMLElement>(".xm-version__chars")!;
@@ -345,6 +378,9 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   let ctxIds: string[] = [];
   /** 提醒弹层当前编辑的便签 */
   let remindId = "";
+  let scheduleId = "";
+  let scheduleRevision: number | null = null;
+  let scheduling = false;
   /** 弹层锚点：右键光标位置，提醒弹层从菜单打开时沿用 */
   let popX = 0;
   let popY = 0;
@@ -1790,18 +1826,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   function closePops(): void {
     closeCtx();
     closeRemind();
-  }
-
-  /** 弹层 fixed 定位：先摆出来量尺寸，再按视口夹紧（留 8px 边距，贴边不裁切） */
-  function placePop(el: HTMLElement, x: number, y: number): void {
-    el.hidden = false;
-    el.style.left = "0px";
-    el.style.top = "0px";
-    const rect = el.getBoundingClientRect();
-    const left = Math.max(8, Math.min(x, window.innerWidth - rect.width - 8));
-    const top = Math.max(8, Math.min(y, window.innerHeight - rect.height - 8));
-    el.style.left = Math.round(left) + "px";
-    el.style.top = Math.round(top) + "px";
+    closeSchedule(false);
   }
 
   function openCtx(x: number, y: number, card: HTMLElement | null): void {
@@ -1836,6 +1861,8 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     ctxOpenItem.hidden = !single;
     ctxRemindItem.hidden = !single;
     const targets = notes.filter((note) => ctxIds.includes(note.id));
+    const kind = targets[0]?.kind;
+    ctxScheduleItem.hidden = !single || (kind !== "memo" && kind !== "todo");
     const allPinned = targets.length > 0 && targets.every((note) => note.pinned);
     ctxPinItem.textContent = allPinned ? "取消置顶" : "置顶";
     const activeColor = single ? targets[0]?.color ?? "" : "";
@@ -1878,6 +1905,90 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     } finally {
       busy = false;
     }
+  }
+
+  function openSchedule(note: Note, x: number, y: number): void {
+    scheduleId = note.id;
+    scheduleRevision = null;
+    scheduleField.value = toYmd(new Date());
+    scheduleLayer.hidden = false;
+    placePop(scheduleForm, x, y, 64);
+    scheduleField.focus();
+  }
+
+  function closeSchedule(restoreFocus = true): void {
+    if (scheduleLayer.hidden || scheduling) return;
+    scheduleLayer.hidden = true;
+    scheduleForm.hidden = true;
+    if (restoreFocus) {
+      const card = listEl.querySelector<HTMLElement>('.xm-card[data-id="' + CSS.escape(scheduleId) + '"]');
+      (card ?? searchEl).focus();
+    }
+    scheduleId = "";
+  }
+
+  function setScheduling(active: boolean): void {
+    scheduling = active;
+    for (const control of scheduleControls) control.disabled = active;
+    scheduleSubmit.textContent = active ? "安排中…" : "安排";
+    if (active) scheduleForm.focus();
+  }
+
+  async function scheduleToCalendar(): Promise<void> {
+    if (scheduling || scheduleLayer.hidden) return;
+    const date = scheduleField.value;
+    if (!scheduleField.validity.valid) {
+      showToast("先选一个有效的日期");
+      scheduleField.focus();
+      return;
+    }
+    const note = notes.find((item) => item.id === scheduleId);
+    if (!note || (note.kind !== "memo" && note.kind !== "todo")) {
+      showToast("这张便签已经不在列表里了。");
+      return;
+    }
+    let title = note.title.trim();
+    if (!title) {
+      const firstLine = note.content.split(/\r\n|\r|\n/).map((line) => line.trim()).find(Boolean) ?? "";
+      title = Array.from(firstLine).slice(0, 24).join("") || "未命名便签";
+    }
+    let content = note.content;
+    if (note.kind === "todo" && note.todos.length > 0) {
+      const lines = note.todos.slice().sort((a, b) => a.order - b.order)
+        .map((item) => (item.done ? "[x] " : "[ ] ") + item.text);
+      content = [content, lines.join("\n")].filter(Boolean).join("\n\n");
+    }
+    setScheduling(true);
+    try {
+      scheduleRevision ??= (await loadCalendar()).revision;
+      await saveCalendarEvent({
+        title,
+        note: Array.from(content).slice(0, CALENDAR_EVENT_NOTE_LIMIT).join(""),
+        date,
+        done: false,
+        color: normalizeNoteColor(note.color),
+        remindAt: null,
+      }, scheduleRevision);
+    } catch (error) {
+      scheduleRevision = null;
+      if (isCalendarRevisionConflict(error)) {
+        try {
+          scheduleRevision = (await loadCalendar()).revision;
+        } catch (reloadError) {
+          showToast("重新读取日历失败：" + errorBrief(calendarErrorMessage(reloadError)), 3200);
+        }
+        if (scheduleRevision !== null) showToast("日历已更新，请再试一次。", 3200);
+      } else {
+        showToast("安排失败：" + errorBrief(calendarErrorMessage(error)), 3200);
+      }
+      setScheduling(false);
+      scheduleSubmit.focus();
+      return;
+    }
+    setScheduling(false);
+    closeSchedule();
+    const [, month, day] = date.split("-");
+    showToast("已安排到 " + Number(month) + "/" + Number(day) + " · 便签保留");
   }
 
   // ---------- 复制正文 / 导出 Markdown（task-48）----------
@@ -2387,6 +2498,9 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
       void copyNotes(ids);
     } else if (act === "remind") {
       openRemind(ids[0] ?? "", x, y);
+    } else if (act === "schedule" && ids.length === 1) {
+      const note = targets[0];
+      if (note?.kind === "memo" || note?.kind === "todo") openSchedule(note, x, y);
     } else if (act === "delete") {
       // 右键删除是明确的动作：单张直接进回收站（有撤销），多张走批量
       if (ids.length === 1) void deleteFromPanel(ids[0]);
@@ -2427,6 +2541,21 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     }
   });
 
+  scheduleLayer.addEventListener("click", (event) => {
+    const target = event.target;
+    if (!(target instanceof HTMLElement) || scheduling) return;
+    if (target === scheduleLayer || target.closest("[data-schedule-cancel]")) {
+      closeSchedule();
+      return;
+    }
+    const day = target.closest<HTMLButtonElement>("[data-schedule-day]")?.dataset.scheduleDay;
+    if (day !== undefined) scheduleField.value = toYmd(addDays(new Date(), Number(day)));
+  });
+  scheduleForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void scheduleToCalendar();
+  });
+
   // 点弹层外面收起：捕获阶段先于卡片自己的 click，避免"菜单没收起就打开了便签"
   document.addEventListener(
     "pointerdown",
@@ -2440,7 +2569,11 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
 
   // 列表滚动 / 窗口尺寸变化：弹层跟着光标定位，位置一换算就废了，直接收起
   listEl.addEventListener("scroll", () => closeCtx());
-  window.addEventListener("resize", () => closePops());
+  window.addEventListener("resize", () => {
+    closeCtx();
+    closeRemind();
+    if (!scheduleLayer.hidden) placePop(scheduleForm, popX, popY, 64);
+  });
 
   listEl.addEventListener("pointermove", (event) => {
     const target = event.target as HTMLElement;
@@ -2518,16 +2651,34 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   filtersClearBtn.addEventListener("click", () => clearFilters());
   memoBtn.addEventListener("click", () => void createNote("memo"));
   clipboardBtn.addEventListener("click", () => void createFromClipboard());
+  calendarBtn.addEventListener("click", () => {
+    void (async () => {
+      try {
+        await openCalendarWindow({ view: "month", date: null });
+        await hideCurrent();
+      } catch (error) {
+        console.error("打开日历失败", error);
+        showToast("打开日历失败，请稍后再试。");
+      }
+    })();
+  });
   todoBtn.addEventListener("click", () => void createNote("todo"));
   vaultBtn.addEventListener("click", () => void createNote("vault"));
   trashBtn.addEventListener("click", () => setMode(mode === "trash" ? "list" : "trash"));
+  // 连点设置时只发一次打开请求：后端建窗有约 0.3 秒的耗时，
+  // 期间重复请求会被后端挡成“窗口正在打开”，面板这里也没必要跟着排队。
+  let settingsOpening = false;
   settingsBtn.addEventListener("click", () => {
+    if (settingsOpening) return;
+    settingsOpening = true;
     void (async () => {
       try {
         await api.openSettings();
         await hideCurrent();
       } catch (error) {
         console.error("打开设置失败", error);
+      } finally {
+        settingsOpening = false;
       }
     })();
   });
@@ -2563,6 +2714,22 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   });
 
   document.addEventListener("keydown", (event) => {
+    if (!scheduleLayer.hidden) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeSchedule();
+      } else if (event.key === "Tab") {
+        const first = scheduleControls[0];
+        const last = scheduleControls[scheduleControls.length - 1];
+        const active = document.activeElement;
+        if (scheduling) event.preventDefault();
+        else if (!scheduleControls.some((control) => control === active) || active === (event.shiftKey ? first : last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        }
+      }
+      return;
+    }
     const inSearch = document.activeElement === searchEl;
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
       if (mode !== "list") return;

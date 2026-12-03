@@ -16,6 +16,10 @@ export const NOTE_COLORS = [
 
 export type NoteColor = (typeof NOTE_COLORS)[number]["key"];
 
+export function normalizeNoteColor(key: string): NoteColor {
+  return NOTE_COLORS.find((color) => color.key === key)?.key ?? "yellow";
+}
+
 /** 把 key 翻成给人看的中文名；不认识的 key 原样返回。 */
 export function colorLabel(key: string): string {
   const found = NOTE_COLORS.find((color) => color.key === key);

@@ -1,0 +1,306 @@
+/* 日历的新建/编辑弹层。只属于日历窗口，别处不引用。 */
+
+.xm-cal-dialog {
+  position: fixed;
+  inset: 0;
+  z-index: 9000;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(58, 42, 12, 0.32);
+  animation: xm-cal-dialog-fade 140ms ease-out both;
+  font-family: var(--xm-font-ui);
+  color: var(--xm-ink);
+}
+
+.xm-cal-dialog.is-closing {
+  animation: xm-cal-dialog-out var(--xm-cal-dialog-out) ease-in both;
+}
+
+@keyframes xm-cal-dialog-out {
+  to { opacity: 0; }
+}
+
+@keyframes xm-cal-dialog-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.xm-cal-dialog__card {
+  width: min(430px, 100%);
+  max-height: 90vh;
+  overflow: auto;
+  padding: 20px 22px 16px;
+  border: 1px solid rgba(120, 88, 20, 0.22);
+  border-radius: var(--xm-radius-panel, 14px);
+  background:
+    linear-gradient(180deg, rgba(255, 253, 243, 0.98), rgba(255, 246, 222, 0.98)),
+    var(--xm-cal-paper, #fffaf0);
+  box-shadow: 0 2px 4px rgba(80, 56, 12, 0.16), 0 24px 60px -18px rgba(80, 56, 12, 0.4);
+  animation: xm-cal-dialog-in 140ms ease-out both;
+}
+
+@keyframes xm-cal-dialog-in {
+  from { transform: translateY(4px); }
+  to { transform: none; }
+}
+
+.xm-cal-dialog__progress {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xm-cal-dialog,
+  .xm-cal-dialog.is-closing,
+  .xm-cal-dialog * {
+    animation: none;
+    transition: none;
+  }
+}
+
+.xm-cal-dialog__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.xm-cal-dialog__head h2 {
+  margin: 0;
+  font-family: var(--xm-font-hand, KaiTi, serif);
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.xm-cal-dialog__x {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--xm-ink-soft);
+  font-size: 19px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.xm-cal-dialog__x:hover {
+  background: rgba(120, 88, 20, 0.1);
+  color: var(--xm-ink);
+}
+
+.xm-cal-dialog__field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 12px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--xm-ink-soft);
+}
+
+.xm-cal-dialog__field > span {
+  letter-spacing: 0.04em;
+}
+
+.xm-cal-dialog__field small {
+  font-size: 11px;
+  opacity: 0.72;
+}
+
+.xm-cal-dialog__field input,
+.xm-cal-dialog__field select,
+.xm-cal-dialog__field textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 1px solid rgba(120, 88, 20, 0.24);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.62);
+  color: var(--xm-ink);
+  font: inherit;
+  font-size: 14px;
+  outline: none;
+  transition: border-color 0.14s, box-shadow 0.14s, background 0.14s;
+}
+
+.xm-cal-dialog__field input:focus,
+.xm-cal-dialog__field select:focus,
+.xm-cal-dialog__field textarea:focus {
+  border-color: var(--xm-accent, #d9912b);
+  background: rgba(255, 255, 255, 0.9);
+  box-shadow: 0 0 0 3px rgba(217, 145, 43, 0.16);
+}
+
+.xm-cal-dialog__field textarea {
+  resize: vertical;
+  min-height: 52px;
+}
+
+.xm-cal-dialog__row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.xm-cal-dialog__swatches {
+  display: flex;
+  gap: 8px;
+  padding: 2px 0;
+}
+
+.xm-cal-dialog__swatch {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid rgba(80, 56, 12, 0.2);
+  border-radius: 50%;
+  cursor: pointer;
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.6);
+  transition: transform 0.12s var(--xm-ease-spring, ease), box-shadow 0.12s;
+}
+
+.xm-cal-dialog__swatch[data-color="yellow"] { background: #ffde55; }
+.xm-cal-dialog__swatch[data-color="pink"] { background: #ffd6e2; }
+.xm-cal-dialog__swatch[data-color="mint"] { background: #d7f3df; }
+.xm-cal-dialog__swatch[data-color="sky"] { background: #d9ecff; }
+.xm-cal-dialog__swatch[data-color="lavender"] { background: #e9e1ff; }
+.xm-cal-dialog__swatch[data-color="rose"] { background: #ffd9d6; }
+
+.xm-cal-dialog__swatch:hover {
+  transform: translateY(-1px) scale(1.06);
+}
+
+.xm-cal-dialog__swatch[data-selected] {
+  box-shadow: 0 0 0 2px rgba(255, 253, 243, 0.95), 0 0 0 4px var(--xm-accent, #d9912b);
+}
+
+.xm-cal-dialog__check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 2px 0 10px;
+  font-size: 13px;
+  color: var(--xm-ink-soft);
+  cursor: pointer;
+}
+
+.xm-cal-dialog__check input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--xm-accent, #d9912b);
+}
+
+.xm-cal-dialog__error {
+  margin: 2px 0 8px;
+  font-size: 12px;
+  color: #a63d2a;
+}
+
+.xm-cal-dialog__confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 2px 0 10px;
+  padding: 9px 10px;
+  border: 1px solid rgba(166, 61, 42, 0.24);
+  border-radius: 8px;
+  background: rgba(166, 61, 42, 0.07);
+  color: #8a3a28;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.xm-cal-dialog__confirm-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 6px;
+}
+
+.xm-cal-dialog__confirm .xm-btn {
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
+[data-theme="night"] .xm-cal-dialog__confirm {
+  border-color: rgba(240, 160, 142, 0.28);
+  background: rgba(240, 160, 142, 0.1);
+  color: #f0a08e;
+}
+
+.xm-cal-dialog__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px dashed rgba(120, 88, 20, 0.2);
+}
+
+.xm-cal-dialog__foot-right {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.xm-cal-dialog__delete {
+  color: #a63d2a !important;
+  border-color: rgba(166, 61, 42, 0.3) !important;
+  background: rgba(166, 61, 42, 0.06) !important;
+}
+
+.xm-cal-dialog__card[data-busy="1"] {
+  cursor: progress;
+}
+
+.xm-cal-dialog__card[data-busy="1"] button {
+  opacity: 0.62;
+}
+
+[data-theme="night"] .xm-cal-dialog {
+  background: rgba(8, 6, 2, 0.56);
+}
+
+[data-theme="night"] .xm-cal-dialog__card {
+  border-color: rgba(241, 230, 204, 0.2);
+  background: linear-gradient(180deg, rgba(48, 42, 28, 0.98), rgba(35, 30, 19, 0.99));
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.5), 0 24px 60px -18px rgba(0, 0, 0, 0.8);
+}
+
+[data-theme="night"] .xm-cal-dialog__field input,
+[data-theme="night"] .xm-cal-dialog__field select,
+[data-theme="night"] .xm-cal-dialog__field textarea {
+  border-color: rgba(241, 230, 204, 0.24);
+  background: rgba(0, 0, 0, 0.25);
+  color: var(--xm-ink);
+}
+
+[data-theme="night"] .xm-cal-dialog__field input:focus,
+[data-theme="night"] .xm-cal-dialog__field select:focus,
+[data-theme="night"] .xm-cal-dialog__field textarea:focus {
+  background: rgba(0, 0, 0, 0.4);
+}
+
+[data-theme="night"] .xm-cal-dialog__error {
+  color: #f0a08e;
+}
+
+[data-theme="night"] .xm-cal-dialog__foot {
+  border-top-color: rgba(241, 230, 204, 0.18);
+}
+
+@media (max-width: 520px) {
+  .xm-cal-dialog {
+    padding: 12px;
+  }
+  .xm-cal-dialog__row {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+}

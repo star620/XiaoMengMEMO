@@ -1,0 +1,400 @@
+/* 日历窗口外壳 + C/E 共享的颜色令牌。
+   视图自己的布局在 calendar-month.css / calendar-wall.css。 */
+
+/* 日历窗口的 #app 本身就是纸面。这里必须用 #app.xm-cal：
+   app.css 的 #app 设了 position:relative 和 100vw/100vh，优先级高于 .xm-cal；
+   不压过它，inset 只会把纸面往右下推 8px，圆角也会被窗口边缘裁掉。 */
+#app.xm-cal {
+  position: absolute;
+  inset: 8px;
+  width: auto;
+  height: auto;
+}
+
+.xm-cal {
+  --xm-course-blue: #dfeaf8;
+  --xm-course-blue-ink: #35577e;
+  --xm-course-pink: #f8e2e9;
+  --xm-course-pink-ink: #8a4f64;
+  --xm-course-green: #dfeee4;
+  --xm-course-green-ink: #3f6b50;
+  --xm-course-orange: #f8ead6;
+  --xm-course-orange-ink: #8a5a24;
+  --xm-course-purple: #e9e3f6;
+  --xm-course-purple-ink: #5c4a7a;
+  --xm-course-teal: #dcefee;
+  --xm-course-teal-ink: #2f6b68;
+  --xm-cal-paper: #fffaf0;
+  --xm-cal-line: rgba(120, 88, 20, 0.16);
+  --xm-cal-line-soft: rgba(120, 88, 20, 0.09);
+  --xm-cal-hover: rgba(217, 145, 43, 0.1);
+  --xm-cal-today: rgba(243, 180, 69, 0.16);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid rgba(120, 88, 20, 0.18);
+  border-radius: var(--xm-radius-panel);
+  color: var(--xm-ink);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.7),
+    0 18px 42px -18px rgba(60, 42, 8, 0.5),
+    0 4px 14px -6px rgba(60, 42, 8, 0.22);
+  background:
+    radial-gradient(120% 90% at 12% 0%, rgba(255, 255, 255, 0.65), transparent 60%),
+    linear-gradient(160deg, #fffdf6 0%, #fff8e4 56%, #fff2cf 100%);
+  font-family: var(--xm-font-ui, "Microsoft YaHei UI", "Microsoft YaHei", sans-serif);
+}
+
+/* 浅色纸面上的次要文字：0.6 的透明度只有约 3.2:1，提到 4.5:1 以上；夜间沿用 tokens。 */
+:root:not([data-theme="night"]) .xm-cal {
+  --xm-ink-soft: rgba(81, 68, 35, 0.78);
+}
+
+.xm-cal__head {
+  box-sizing: border-box;
+  display: flex;
+  flex: 0 0 52px;
+  align-items: center;
+  gap: 18px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--xm-cal-line-soft);
+  background: linear-gradient(180deg, rgba(255, 253, 246, 0.9), rgba(255, 249, 233, 0.55));
+}
+
+.xm-cal__brand {
+  flex: 0 0 auto;
+  font-family: var(--xm-font-hand, "XM WenKai", "KaiTi", serif);
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--xm-ink-strong);
+}
+
+.xm-cal__brand span {
+  font-weight: 400;
+  color: var(--xm-ink-soft);
+}
+
+.xm-cal__tabs {
+  display: inline-flex;
+  flex: 0 0 auto;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(120, 88, 20, 0.06);
+  box-shadow: inset 0 0 0 1px rgba(120, 88, 20, 0.08);
+}
+
+.xm-cal__tab {
+  box-sizing: border-box;
+  height: 28px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--xm-ink-soft);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.xm-cal__tab:hover {
+  color: var(--xm-ink);
+  background: rgba(255, 255, 255, 0.6);
+}
+
+.xm-cal__tab:focus-visible {
+  outline: 2px solid var(--xm-accent);
+  outline-offset: 2px;
+}
+
+.xm-cal__tab[data-active="1"] {
+  color: var(--xm-accent-ink);
+  background: #fffdf6;
+  box-shadow: 0 1px 2px rgba(90, 62, 10, 0.1), inset 0 0 0 1px rgba(120, 88, 20, 0.1);
+  font-weight: 600;
+}
+
+.xm-cal__campus {
+  margin-left: auto;
+  flex: 0 0 auto;
+  padding: 3px 10px;
+  border: 1px solid var(--xm-cal-line);
+  border-radius: 999px;
+  color: var(--xm-ink-soft);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+}
+
+/* 纸窗右上角：最小化与收起日历。 */
+.xm-cal__actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  margin-left: 2px;
+}
+
+.xm-cal__head {
+  user-select: none;
+}
+
+.xm-cal__view {
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.xm-cal-content-in {
+  animation: xm-cal-content-in 80ms ease-out;
+}
+
+@keyframes xm-cal-content-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+/* C 和 E 共用的小按钮底座；具体尺寸由各自样式覆盖。 */
+.xm-cal .xm-btn {
+  border-radius: 7px;
+}
+
+@media (max-width: 700px) {
+  .xm-cal__head {
+    gap: 10px;
+    padding: 0 12px;
+  }
+  .xm-cal__brand span {
+    display: none;
+  }
+  .xm-cal__brand {
+    font-size: 15px;
+  }
+  .xm-cal__campus {
+    display: none;
+  }
+}
+
+
+/* ==========================================================================
+   夜间纸色：日历窗口外壳与共享课程色
+   C/E 自身布局都用变量，这里只把外壳纸底、顶栏、tabs 和课程 tint 换成深纸。
+   ========================================================================== */
+:root[data-theme="night"] .xm-cal {
+  --xm-course-blue: #2b3a49;
+  --xm-course-blue-ink: #c7dcf2;
+  --xm-course-pink: #3a2c33;
+  --xm-course-pink-ink: #f0c9d6;
+  --xm-course-green: #2b3a2f;
+  --xm-course-green-ink: #c8e2cf;
+  --xm-course-orange: #3a3123;
+  --xm-course-orange-ink: #f0d2a8;
+  --xm-course-purple: #332e42;
+  --xm-course-purple-ink: #d8cdf0;
+  --xm-course-teal: #273a39;
+  --xm-course-teal-ink: #bfe3e0;
+  --xm-cal-paper: #2a2517;
+  --xm-cal-line: rgba(241, 230, 204, 0.18);
+  --xm-cal-line-soft: rgba(241, 230, 204, 0.1);
+  --xm-cal-hover: rgba(241, 196, 110, 0.08);
+  --xm-cal-today: rgba(232, 170, 62, 0.14);
+
+  border-color: rgba(241, 230, 204, 0.16);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 18px 42px -18px rgba(0, 0, 0, 0.8),
+    0 4px 14px -6px rgba(0, 0, 0, 0.54);
+  background:
+    radial-gradient(110% 80% at 14% 0%, rgba(255, 226, 164, 0.06), transparent 58%),
+    linear-gradient(160deg, #302a1c 0%, #292416 55%, #221e13 100%);
+}
+
+:root[data-theme="night"] .xm-cal__head {
+  background: linear-gradient(180deg, rgba(58, 52, 37, 0.94), rgba(43, 39, 24, 0.7));
+}
+
+:root[data-theme="night"] .xm-cal__tabs {
+  background: rgba(241, 230, 204, 0.06);
+  box-shadow: inset 0 0 0 1px rgba(241, 230, 204, 0.1);
+}
+
+:root[data-theme="night"] .xm-cal__tab:hover {
+  background: rgba(241, 230, 204, 0.08);
+}
+
+:root[data-theme="night"] .xm-cal__tab[data-active="1"] {
+  color: #f7d79c;
+  background: #3a3425;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), inset 0 0 0 1px rgba(241, 230, 204, 0.16);
+}
+
+:root[data-theme="night"] .xm-cal__campus {
+  border-color: rgba(241, 230, 204, 0.18);
+}
+
+/* 首次读取失败：停在这里，只给重试，不渲染可编辑的演示日历。 */
+.xm-cal__load-error {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.xm-cal__load-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: min(420px, 100%);
+  padding: 28px 26px 24px;
+  border: 1px solid var(--xm-cal-line);
+  border-radius: var(--xm-radius-panel);
+  background: rgba(255, 251, 239, 0.86);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.7) inset, 0 18px 40px -24px rgba(60, 42, 8, 0.45);
+  text-align: center;
+}
+
+.xm-cal__load-mark {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  margin-bottom: 12px;
+  border-radius: 50%;
+  background: rgba(166, 61, 42, 0.1);
+  color: #a63d2a;
+  font-family: var(--xm-font-hand, KaiTi, serif);
+  font-size: 24px;
+  font-weight: 700;
+}
+
+.xm-cal__load-card h2 {
+  margin: 0 0 8px;
+  font-family: var(--xm-font-hand, KaiTi, serif);
+  font-size: 21px;
+  color: var(--xm-ink-strong);
+}
+
+.xm-cal__load-card p {
+  margin: 0 0 6px;
+  color: var(--xm-ink-soft);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.xm-cal__load-detail {
+  max-height: 4.8em;
+  overflow: auto;
+  word-break: break-word;
+  font-size: 11.5px !important;
+  opacity: 0.72;
+}
+
+.xm-cal__load-hint {
+  margin-bottom: 16px !important;
+}
+
+:root[data-theme="night"] .xm-cal__load-card {
+  background: rgba(48, 42, 28, 0.9);
+  border-color: var(--xm-cal-line);
+}
+
+:root[data-theme="night"] .xm-cal__load-mark {
+  background: rgba(240, 160, 142, 0.14);
+  color: #f0a08e;
+}
+
+/* 页面中的写入反馈。 */
+.xm-cal__toast,
+.xm-cal__receipt,
+.xm-cal__undo {
+  border-radius: 999px;
+  color: #5c4318;
+  background: rgba(255, 246, 219, 0.96);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.8) inset, 0 10px 26px -12px rgba(92, 67, 24, 0.55);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.xm-cal__toast,
+.xm-cal__receipt {
+  position: fixed;
+  z-index: 40;
+  pointer-events: none;
+  opacity: 0;
+}
+
+.xm-cal__toast {
+  left: 50%;
+  bottom: 22px;
+  max-width: min(520px, calc(100vw - 40px));
+  padding: 9px 16px;
+  translate: -50% 0;
+}
+
+.xm-cal__receipt {
+  padding: 3px 9px;
+  white-space: nowrap;
+}
+
+.xm-cal__toast[data-show="1"],
+.xm-cal__receipt[data-show="1"] {
+  opacity: 1;
+}
+
+.xm-cal__undo-list {
+  position: fixed;
+  right: 18px;
+  bottom: 64px;
+  z-index: 41;
+  box-sizing: border-box;
+  display: grid;
+  justify-items: end;
+  gap: 6px;
+  max-width: calc(100vw - 36px);
+  max-height: min(45vh, calc(100vh - 72px));
+  overflow: auto;
+  padding: 4px;
+  pointer-events: none;
+}
+
+.xm-cal__undo {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 7px 5px 12px;
+  pointer-events: auto;
+}
+
+.xm-cal__undo .xm-btn {
+  min-height: 28px;
+  white-space: nowrap;
+}
+
+.xm-cal__undo .xm-btn[hidden] {
+  display: none;
+}
+
+.xm-cal__undo .xm-btn:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 1px;
+}
+
+:root[data-theme="night"] :is(.xm-cal__toast, .xm-cal__receipt, .xm-cal__undo) {
+  color: #f4e3bd;
+  background: rgba(60, 51, 32, 0.97);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.08) inset, 0 10px 26px -12px rgba(0, 0, 0, 0.8);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xm-cal-content-in {
+    animation: none;
+  }
+
+  .xm-cal .xm-cal__tab,
+  .xm-cal .xm-btn {
+    transition: none;
+  }
+}

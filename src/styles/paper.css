@@ -1700,7 +1700,10 @@
   height: 100%;
   overflow-y: auto;
   /* 上下内边距 14/16 → 10/10：真实窗口内容区约 480x600，六组设置要一屏放下 */
+  /* 底部留白由 17.3 的 .xm-chrome__body > .xm-settings 统一留出，
+     这里只保留内容自身的内边距，避免滚到底时空白叠成两倍。 */
   padding: 10px 14px 10px;
+  scroll-padding-bottom: 10px;
   border-radius: var(--xm-radius-panel);
   background-color: var(--xm-sheet-a);
   background-image:
@@ -1715,17 +1718,48 @@
   animation: xm-panel-in var(--xm-dur-panel) var(--xm-ease-out) backwards;
 }
 .xm-settings__group {
-  /* 组间距 14 → 8 → 4：四组主要设置要在一屏内放下，不做无意义的滚动 */
-  margin-top: 4px;
+  margin-top: 10px;
 }
 .xm-settings__group-title {
   margin: 0;
   font-family: var(--xm-font-ui);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 600;
-  line-height: 14px;
+  line-height: 1.5;
   letter-spacing: 1px;
   color: var(--xm-ink-soft);
+}
+.xm-settings__advanced {
+  border-radius: 5px;
+  color: var(--xm-ink-soft);
+  font-size: 12px;
+}
+.xm-settings__advanced > summary {
+  padding: 5px 2px;
+  border-radius: inherit;
+  cursor: pointer;
+}
+.xm-settings__advanced > summary:focus-visible {
+  outline: 2px solid var(--xm-accent);
+  outline-offset: -2px;
+}
+.xm-settings__restore {
+  flex-wrap: wrap;
+  row-gap: 5px;
+}
+.xm-settings__restore > .xm-row__label {
+  flex-basis: 92px;
+}
+.xm-settings__restore-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+.xm-settings__key-hint {
+  margin: 2px 2px 3px;
+  color: var(--xm-ink-soft);
+  font-size: 11px;
 }
 /* 设置行：底部一条虚线，像手账里画的分隔线 */
 .xm-row {
@@ -1752,6 +1786,16 @@
   margin-top: 1px;
   font-size: 10.5px;
   line-height: 1.45;
+  color: var(--xm-ink-soft);
+}
+/* 课程表状态：一行小字，不抢主标签的视觉重量 */
+.xm-settings__hint {
+  flex: 0 1 auto;
+  max-width: 58%;
+  font-family: var(--xm-font-ui);
+  font-size: 11px;
+  line-height: 1.4;
+  text-align: right;
   color: var(--xm-ink-soft);
 }
 
@@ -2268,6 +2312,7 @@
   outline-offset: 1px;
 }
 
+
 /* ---------- 17.3 内页：铺满窗口的米白纸（不再往里缩） ---------- */
 .xm-chrome__body {
   position: relative;
@@ -2307,6 +2352,13 @@
   background-color: transparent;
   background-image: none;
   animation: none; /* 纸张已经用纸窗的入场动画出现过，内容别再弹一次 */
+}
+/* 设置页没有面板那样的底部状态栏，滚动区如果一直顶到窗口下沿，
+   中段内容会像被刀切掉。这里把滚动视口整体抬高 16px，
+   让下面露出纸窗自己的纸面，形成和面板底部一致的一点收口。 */
+.xm-chrome__body > .xm-settings {
+  height: auto;
+  margin-bottom: 16px;
 }
 .xm-chrome__body > .xm-reminder {
   height: 100%;

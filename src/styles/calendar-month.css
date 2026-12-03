@@ -1,0 +1,826 @@
+/* C · 月历 + 右侧当日日程
+   只负责本视图的布局与视觉；窗口纸底、按钮、课程色令牌都在 calendar.css / paper.css。
+   颜色尽量用 tokens（--xm-ink / --xm-line / --xm-accent），夜间主题自动跟随。 */
+
+.xm-month-view {
+  box-sizing: border-box;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(276px, 322px);
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* ==========================================================================
+   左：月历
+   ========================================================================== */
+.xm-month {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding: 14px 14px 10px 20px;
+  overflow: hidden;
+}
+
+.xm-month__head {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.xm-month__title {
+  flex: 0 0 auto;
+  font-family: var(--xm-font-hand);
+  font-size: 27px;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: 0.05em;
+  color: var(--xm-ink-strong);
+  white-space: nowrap;
+}
+
+.xm-month__title span {
+  margin-left: 5px;
+  font-family: var(--xm-font-ui);
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: 0.02em;
+  color: var(--xm-ink-soft);
+}
+
+.xm-month__actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+}
+
+.xm-month__actions .xm-btn--ghost {
+  box-sizing: border-box;
+  min-width: 27px;
+  height: 27px;
+  padding: 0 6px;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.xm-month__actions [data-act="today"] {
+  font-size: 10.5px;
+}
+
+.xm-month__actions .xm-btn:not(.xm-btn--ghost) {
+  box-sizing: border-box;
+  height: 27px;
+  padding: 0 10px;
+  font-size: 11px;
+}
+
+.xm-month__weekdays {
+  display: grid;
+  flex: 0 0 auto;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  margin-top: 10px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--xm-line);
+}
+
+.xm-month__weekdays span {
+  min-width: 0;
+  text-align: center;
+  font-size: 9.5px;
+  letter-spacing: 0.12em;
+  color: var(--xm-ink-soft);
+}
+
+.xm-month__weekdays span[data-weekend="1"] {
+  color: color-mix(in srgb, var(--xm-ink) 44%, transparent);
+}
+
+/* 6 行等分剩余高度：窗口高矮变化时格子自己伸缩，不出现整页纵向滚动。 */
+.xm-month__grid {
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-template-rows: repeat(6, minmax(0, 1fr));
+  min-height: 0;
+  border-left: 1px solid var(--xm-cal-line-soft);
+  border-top: 1px solid var(--xm-cal-line-soft);
+}
+
+.xm-month__day {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 4px 5px 3px;
+  border: 0;
+  border-right: 1px solid var(--xm-cal-line-soft);
+  border-bottom: 1px solid var(--xm-cal-line-soft);
+  border-radius: 0;
+  background: rgba(255, 253, 244, 0.18);
+  color: var(--xm-ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  -webkit-appearance: none;
+  appearance: none;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color var(--xm-dur-quick) var(--xm-ease-out),
+    box-shadow var(--xm-dur-quick) var(--xm-ease-out);
+}
+
+.xm-month__day:hover {
+  background: var(--xm-cal-hover);
+}
+
+.xm-month__day:focus-visible {
+  z-index: 2;
+  outline: 2px solid var(--xm-accent);
+  outline-offset: -2px;
+}
+
+.xm-month__day[data-outside="1"] {
+  background: color-mix(in srgb, var(--xm-ink) 3.5%, transparent);
+}
+
+.xm-month__day[data-weekend="1"] {
+  background: color-mix(in srgb, var(--xm-ink) 1.8%, transparent);
+}
+
+.xm-month__day[data-today="1"] {
+  background: linear-gradient(
+    180deg,
+    var(--xm-cal-today),
+    color-mix(in srgb, var(--xm-cal-today) 32%, transparent)
+  );
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--xm-accent) 42%, transparent);
+}
+
+.xm-month__day[data-selected="1"] {
+  background: linear-gradient(180deg, rgba(226, 174, 86, 0.22), rgba(226, 174, 86, 0.06));
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--xm-accent) 62%, transparent);
+}
+
+.xm-month__day[data-selected="1"][data-today="1"] {
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--xm-accent) 72%, transparent);
+}
+
+.xm-month__daynum {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  align-self: flex-start;
+  min-width: 21px;
+  height: 21px;
+  margin-left: -2px;
+  border-radius: 50%;
+  font-family: var(--xm-font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--xm-ink);
+}
+
+.xm-month__day[data-outside="1"] .xm-month__daynum {
+  color: var(--xm-ink-soft);
+  font-weight: 400;
+}
+
+.xm-month__day[data-today="1"] .xm-month__daynum,
+.xm-month__day[data-selected="1"] .xm-month__daynum {
+  min-width: 21px;
+  color: #fff8e8;
+  background: linear-gradient(180deg, #dba044, #c9862f);
+  box-shadow: 0 1px 2px rgba(90, 60, 10, 0.24);
+}
+
+/* 今天用空心琥珀圈，选中日才填实；两者同时出现时保持填实的选中态。 */
+.xm-month__day[data-today="1"]:not([data-selected="1"]) .xm-month__daynum {
+  color: var(--xm-accent-ink);
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--xm-accent);
+}
+
+.xm-month__items {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  min-height: 0;
+  margin-top: 2px;
+  overflow: hidden;
+}
+
+.xm-month__day[data-outside="1"] .xm-month__items {
+  display: none;
+}
+
+.xm-course-chip,
+.xm-agenda__item {
+  --xm-item-bg: var(--xm-accent-soft);
+  --xm-item-ink: var(--xm-accent-ink);
+}
+
+.xm-course-chip[data-color="blue"],
+.xm-agenda__item[data-color="blue"] {
+  --xm-item-bg: var(--xm-course-blue);
+  --xm-item-ink: var(--xm-course-blue-ink);
+}
+.xm-course-chip[data-color="pink"],
+.xm-agenda__item[data-color="pink"] {
+  --xm-item-bg: var(--xm-course-pink);
+  --xm-item-ink: var(--xm-course-pink-ink);
+}
+.xm-course-chip[data-color="green"],
+.xm-agenda__item[data-color="green"] {
+  --xm-item-bg: var(--xm-course-green);
+  --xm-item-ink: var(--xm-course-green-ink);
+}
+.xm-course-chip[data-color="orange"],
+.xm-agenda__item[data-color="orange"] {
+  --xm-item-bg: var(--xm-course-orange);
+  --xm-item-ink: var(--xm-course-orange-ink);
+}
+.xm-course-chip[data-color="purple"],
+.xm-agenda__item[data-color="purple"] {
+  --xm-item-bg: var(--xm-course-purple);
+  --xm-item-ink: var(--xm-course-purple-ink);
+}
+.xm-course-chip[data-color="teal"],
+.xm-agenda__item[data-color="teal"] {
+  --xm-item-bg: var(--xm-course-teal);
+  --xm-item-ink: var(--xm-course-teal-ink);
+}
+
+.xm-course-chip {
+  display: block;
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 0 3px 0 4px;
+  border-left: 2.5px solid color-mix(in srgb, var(--xm-item-ink) 62%, transparent);
+  border-radius: 2px;
+  background: var(--xm-item-bg);
+  color: var(--xm-item-ink);
+  font-family: var(--xm-font-ui);
+  font-size: 10.5px;
+  line-height: 15px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.xm-month__more {
+  flex: 0 0 auto;
+  padding-left: 3px;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 12px;
+  color: var(--xm-ink-soft);
+  white-space: nowrap;
+}
+
+.xm-month__dot {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--xm-accent);
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+.xm-month__foot {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 12px;
+  padding-top: 8px;
+  font-size: 9.5px;
+  color: var(--xm-ink-soft);
+}
+
+.xm-month__legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.xm-month__legend-chip {
+  width: 10px;
+  height: 8px;
+  border-radius: 2px;
+  border-left: 2px solid var(--xm-course-blue-ink);
+  background: var(--xm-course-blue);
+}
+
+.xm-month__legend-dot {
+  width: 4px;
+  height: 4px;
+  margin-left: 6px;
+  border-radius: 50%;
+  background: var(--xm-accent);
+  opacity: 0.72;
+}
+
+.xm-month__hint {
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   右：当日日程
+   ========================================================================== */
+.xm-agenda {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding: 15px 16px 13px;
+  border-left: 1px solid var(--xm-cal-line);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--xm-ink) 4.5%, transparent),
+    color-mix(in srgb, var(--xm-ink) 1.2%, transparent)
+  );
+}
+
+.xm-agenda__head {
+  flex: 0 0 auto;
+}
+
+.xm-agenda__date {
+  font-family: var(--xm-font-hand);
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: 0.02em;
+  color: var(--xm-ink-strong);
+}
+
+.xm-agenda__meta {
+  margin-top: 4px;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--xm-ink-soft);
+}
+
+.xm-agenda__list {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin-top: 11px;
+  padding-right: 2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.xm-agenda__item {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr);
+  gap: 9px;
+  align-items: start;
+  margin-bottom: 8px;
+}
+
+.xm-agenda__item:last-child {
+  margin-bottom: 0;
+}
+
+.xm-agenda__time {
+  padding-top: 4px;
+  text-align: right;
+  font-size: 9.5px;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  color: var(--xm-ink-soft);
+  white-space: nowrap;
+}
+
+.xm-agenda__body {
+  min-width: 0;
+  padding: 6px 8px 6px 9px;
+  border-left: 3px solid color-mix(in srgb, var(--xm-item-ink) 68%, transparent);
+  border-radius: 4px;
+  background: linear-gradient(
+    160deg,
+    var(--xm-item-bg),
+    color-mix(in srgb, var(--xm-item-bg) 42%, transparent)
+  );
+  box-shadow: 0 1px 1px rgba(80, 55, 15, 0.08);
+}
+
+.xm-agenda__title {
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--xm-item-ink);
+  overflow-wrap: anywhere;
+}
+
+.xm-agenda__where {
+  margin-top: 2px;
+  font-size: 9px;
+  line-height: 1.35;
+  color: color-mix(in srgb, var(--xm-item-ink) 74%, transparent);
+  overflow-wrap: anywhere;
+}
+
+.xm-agenda__empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 96px;
+  padding: 14px 10px;
+  border: 1px dashed var(--xm-line);
+  border-radius: 7px;
+  text-align: center;
+  color: var(--xm-ink-soft);
+}
+
+.xm-agenda__empty b {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--xm-ink);
+}
+
+.xm-agenda__empty span {
+  max-width: 210px;
+  font-size: 9.5px;
+  line-height: 1.5;
+}
+
+.xm-agenda__events {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 32%;
+  margin-top: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px dotted var(--xm-line);
+}
+
+.xm-agenda__events-head {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 9.5px;
+  letter-spacing: 0.08em;
+  color: var(--xm-ink-soft);
+}
+
+.xm-agenda__event-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-height: 0;
+  margin-top: 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.xm-agenda__event {
+  --xm-event-dot: var(--xm-accent);
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 5px 7px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--xm-event-dot) 11%, transparent);
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--xm-ink);
+}
+
+.xm-agenda__event[data-color="yellow"] {
+  --xm-event-dot: #c98d2e;
+}
+.xm-agenda__event[data-color="pink"] {
+  --xm-event-dot: #c98a9c;
+}
+.xm-agenda__event[data-color="mint"] {
+  --xm-event-dot: #7fa886;
+}
+.xm-agenda__event[data-color="sky"] {
+  --xm-event-dot: #7fa4c9;
+}
+.xm-agenda__event[data-color="lavender"] {
+  --xm-event-dot: #a08cc4;
+}
+.xm-agenda__event[data-color="rose"] {
+  --xm-event-dot: #c98a8a;
+}
+
+.xm-agenda__event-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  margin-top: 4px;
+  border-radius: 50%;
+  background: var(--xm-event-dot);
+  opacity: 0.85;
+}
+
+.xm-agenda__event-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.xm-agenda__event[data-done="1"] .xm-agenda__event-text {
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--xm-ink) 45%, transparent);
+  color: var(--xm-ink-soft);
+}
+
+.xm-agenda__events-empty {
+  padding: 6px 2px 2px;
+  font-size: 9.5px;
+  line-height: 1.5;
+  color: var(--xm-ink-soft);
+}
+
+.xm-agenda__foot {
+  flex: 0 0 auto;
+  margin-top: 10px;
+}
+
+.xm-agenda__foot .xm-btn {
+  box-sizing: border-box;
+  width: 100%;
+  height: 34px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+/* 滚动条：细、暖墨色，不抢纸感。 */
+.xm-agenda__list,
+.xm-agenda__event-list {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--xm-ink) 26%, transparent) transparent;
+}
+
+.xm-agenda__list::-webkit-scrollbar,
+.xm-agenda__event-list::-webkit-scrollbar {
+  width: 5px;
+}
+
+.xm-agenda__list::-webkit-scrollbar-thumb,
+.xm-agenda__event-list::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--xm-ink) 22%, transparent);
+}
+
+.xm-agenda__list::-webkit-scrollbar-track,
+.xm-agenda__event-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* ==========================================================================
+   窄窗：左右栏叠成上下两段，绝不让 7 列网格撑出横向滚动。
+   ========================================================================== */
+@media (max-width: 980px) {
+  .xm-month-view {
+    grid-template-columns: minmax(0, 1fr) 286px;
+  }
+  .xm-month {
+    padding-left: 16px;
+  }
+}
+
+@media (max-width: 860px) {
+  .xm-month-view {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1.45fr) minmax(0, 1fr);
+  }
+  .xm-month {
+    padding: 10px 10px 8px;
+  }
+  .xm-month__title {
+    font-size: 22px;
+  }
+  .xm-month__weekdays {
+    margin-top: 7px;
+  }
+  /* 叠排后格子只有 44~50px 高，压紧日期与课程条，保证「1 条课程 + N」完整可见。 */
+  .xm-month__day {
+    padding: 1px 4px 2px;
+  }
+  .xm-month__daynum,
+  .xm-month__day[data-today="1"] .xm-month__daynum,
+  .xm-month__day[data-selected="1"] .xm-month__daynum {
+    min-width: 18px;
+    height: 18px;
+    font-size: 10.5px;
+  }
+  .xm-month__items {
+    gap: 1px;
+    margin-top: 1px;
+  }
+  .xm-course-chip {
+    font-size: 7.8px;
+    line-height: 11px;
+  }
+  .xm-month__more {
+    font-size: 7.8px;
+    line-height: 9px;
+  }
+  .xm-month__dot {
+    top: 5px;
+    right: 5px;
+    width: 3.5px;
+    height: 3.5px;
+  }
+  .xm-month__foot {
+    padding-top: 6px;
+  }
+  .xm-agenda {
+    padding: 10px 14px 10px;
+    border-left: 0;
+    border-top: 1px solid var(--xm-cal-line);
+  }
+  .xm-agenda__head {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+  }
+  .xm-agenda__date {
+    font-size: 16px;
+  }
+  .xm-agenda__meta {
+    margin-top: 0;
+  }
+  .xm-agenda__list {
+    margin-top: 8px;
+  }
+  .xm-agenda__events {
+    max-height: 26%;
+  }
+  .xm-agenda__foot .xm-btn {
+    height: 30px;
+    font-size: 10.5px;
+  }
+}
+
+@media (max-width: 560px) {
+  .xm-month-view {
+    grid-template-rows: minmax(0, 1.5fr) minmax(0, 1fr);
+  }
+  .xm-month {
+    padding: 8px 8px 6px;
+  }
+  .xm-month__head {
+    flex-wrap: wrap;
+    row-gap: 5px;
+  }
+  .xm-month__title {
+    font-size: 19px;
+  }
+  .xm-month__title span {
+    font-size: 10px;
+  }
+  .xm-month__actions {
+    gap: 3px;
+  }
+  .xm-month__actions .xm-btn--ghost {
+    min-width: 24px;
+    height: 24px;
+    padding: 0 5px;
+    font-size: 13px;
+  }
+  .xm-month__actions [data-act="today"] {
+    font-size: 9.5px;
+  }
+  .xm-month__actions .xm-btn:not(.xm-btn--ghost) {
+    height: 24px;
+    padding: 0 7px;
+    font-size: 10px;
+  }
+  .xm-month__weekdays {
+    margin-top: 5px;
+    padding-bottom: 3px;
+  }
+  .xm-month__weekdays span {
+    font-size: 8.5px;
+    letter-spacing: 0.06em;
+  }
+  .xm-month__day {
+    padding: 3px 3px 2px;
+  }
+  .xm-month__daynum,
+  .xm-month__day[data-today="1"] .xm-month__daynum,
+  .xm-month__day[data-selected="1"] .xm-month__daynum {
+    min-width: 18px;
+    height: 18px;
+    font-size: 10px;
+  }
+  .xm-course-chip {
+    padding: 0 2px 0 3px;
+    border-left-width: 2px;
+    font-size: 7.6px;
+    line-height: 11px;
+  }
+  .xm-month__more {
+    font-size: 7.6px;
+    line-height: 10px;
+  }
+  .xm-month__dot {
+    top: 5px;
+    right: 5px;
+    width: 3.5px;
+    height: 3.5px;
+  }
+  .xm-month__legend {
+    display: none;
+  }
+  .xm-month__hint {
+    margin-left: 0;
+    font-size: 9px;
+  }
+  .xm-agenda {
+    padding: 8px 10px;
+  }
+  .xm-agenda__head {
+    display: block;
+  }
+  .xm-agenda__date {
+    font-size: 15px;
+  }
+  .xm-agenda__meta {
+    margin-top: 2px;
+    font-size: 9px;
+  }
+  .xm-agenda__item {
+    grid-template-columns: 48px minmax(0, 1fr);
+    gap: 6px;
+  }
+  .xm-agenda__time {
+    font-size: 8px;
+    letter-spacing: -0.02em;
+  }
+  .xm-agenda__body {
+    padding: 5px 7px 5px 8px;
+  }
+  .xm-agenda__title {
+    font-size: 10px;
+  }
+  .xm-agenda__where {
+    font-size: 8.5px;
+  }
+  .xm-agenda__event {
+    font-size: 9.5px;
+  }
+}
+
+/* 窗口很矮时优先给日程留高度，不出现裁切。 */
+@media (max-height: 640px) {
+  .xm-month {
+    padding-top: 8px;
+  }
+  .xm-month__title {
+    font-size: 22px;
+  }
+  .xm-month__foot {
+    display: none;
+  }
+  .xm-agenda {
+    padding-top: 9px;
+    padding-bottom: 9px;
+  }
+  .xm-agenda__date {
+    font-size: 17px;
+  }
+  .xm-agenda__list {
+    margin-top: 8px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xm-month__day {
+    transition: none;
+  }
+}

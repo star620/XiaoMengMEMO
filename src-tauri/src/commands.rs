@@ -1,16 +1,175 @@
 //! 给前端的命令（名字与参数必须和 src/shared/api.ts 完全一致）。
 //! 会创建窗口的命令用 async：Tauri 会把它放到工作线程，避免和 WebView2 抢主线程。
 
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_dialog::DialogExt;
 
 use crate::hotkey;
 use crate::log_line;
 use crate::model::{Note, NoteKind, Point, Settings, Snapshot, TrashItem, WindowState};
 use crate::reminder;
+use crate::schedule_import::{
+    parse_import, read_import, ImportReport, ImportRequest, ImportSource,
+};
+use crate::schedule_model::{
+    CalendarError, CalendarEvent, CalendarOpen, CalendarSnapshot, CalendarTarget, Course,
+    DeleteCalendarItemRequest, ErrorCode, Mutation, SaveCalendarEventRequest, SaveCourseRequest,
+    SaveSemesterRequest, Semester, SetCourseCancellationRequest, SetCourseReminderRequest,
+};
+use crate::schedule_store::{emit_change, Commit, ScheduleStore};
 use crate::store::{ImportResult, Store, VersionDetail, VersionMeta};
 use crate::tray;
 use crate::windows;
+
+// ---------- 日历 ----------
+
+async fn calendar_task<T: Send + 'static>(
+    code: ErrorCode,
+    action: impl FnOnce() -> Result<T, CalendarError> + Send + 'static,
+) -> Result<T, CalendarError> {
+    let result = tauri::async_runtime::spawn_blocking(action)
+        .await
+        .map_err(|error| CalendarError::new(code, "无法完成日历操作，请重试。").with_detail(error))
+        .and_then(|result| result);
+    if let Err(error) = &result {
+        if let Some(detail) = &error.detail {
+            log_line(format!("{} {detail}", error.message));
+        }
+    }
+    result
+}
+
+async fn calendar_mutation<T: Send + 'static>(
+    app: AppHandle,
+    edit: impl FnOnce(&ScheduleStore) -> Result<Commit<Mutation<T>>, CalendarError> + Send + 'static,
+) -> Result<Mutation<T>, CalendarError> {
+    calendar_task(ErrorCode::StorageUnavailable, move || {
+        let commit = edit(&app.state::<ScheduleStore>())?;
+        emit_change(&app, commit.change);
+        Ok(commit.value)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_calendar(app: AppHandle) -> Result<CalendarSnapshot, CalendarError> {
+    calendar_task(ErrorCode::StorageUnavailable, move || {
+        app.state::<ScheduleStore>().snapshot()
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_course(
+    app: AppHandle,
+    request: SaveCourseRequest,
+) -> Result<Mutation<Course>, CalendarError> {
+    calendar_mutation(app, move |store| store.save_course(request)).await
+}
+
+#[tauri::command]
+pub async fn delete_course(
+    app: AppHandle,
+    request: DeleteCalendarItemRequest,
+) -> Result<Mutation<bool>, CalendarError> {
+    calendar_mutation(app, move |store| store.delete_course(request)).await
+}
+
+#[tauri::command]
+pub async fn import_schedule(
+    app: AppHandle,
+    request: ImportRequest,
+) -> Result<Option<ImportReport>, CalendarError> {
+    calendar_task(ErrorCode::StorageUnavailable, move || {
+        let parsed = match request.source {
+            ImportSource::File => {
+                let Some(file) = app
+                    .dialog()
+                    .file()
+                    .set_title("导入课程表")
+                    .add_filter("课程表", &["csv", "json"])
+                    .blocking_pick_file()
+                else {
+                    return Ok(None);
+                };
+                let path = file.into_path().map_err(|error| {
+                    CalendarError::new(ErrorCode::InvalidFile, "无法打开所选课表文件。")
+                        .with_detail(error)
+                })?;
+                read_import(&path)?
+            }
+            ImportSource::Text { format, text } => parse_import(format, text.as_bytes())?,
+        };
+        let commit = app.state::<ScheduleStore>().import(
+            request.expected_revision,
+            parsed,
+            request.semester,
+        )?;
+        emit_change(&app, commit.change);
+        if let Err(error) = app.emit(crate::EVENT_SCHEDULE_IMPORTED, commit.value.summary) {
+            log_line(format!("派发课表导入结果失败：{error}"));
+        }
+        Ok(Some(commit.value))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_calendar_event(
+    app: AppHandle,
+    request: SaveCalendarEventRequest,
+) -> Result<Mutation<CalendarEvent>, CalendarError> {
+    calendar_mutation(app, move |store| store.save_event(request)).await
+}
+
+#[tauri::command]
+pub async fn delete_calendar_event(
+    app: AppHandle,
+    request: DeleteCalendarItemRequest,
+) -> Result<Mutation<bool>, CalendarError> {
+    calendar_mutation(app, move |store| store.delete_event(request)).await
+}
+
+#[tauri::command]
+pub async fn open_calendar_window(
+    app: AppHandle,
+    target: Option<CalendarTarget>,
+) -> Result<CalendarOpen, CalendarError> {
+    calendar_task(ErrorCode::Window, move || {
+        windows::open_calendar(&app, target)
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn get_calendar_open_target(app: AppHandle) -> Result<Option<CalendarOpen>, CalendarError> {
+    windows::calendar_open_target(&app)
+}
+
+#[tauri::command]
+pub async fn save_calendar_semester(
+    app: AppHandle,
+    request: SaveSemesterRequest,
+) -> Result<Mutation<Semester>, CalendarError> {
+    calendar_mutation(app, move |store| store.save_semester(request)).await
+}
+
+#[tauri::command]
+pub async fn set_course_cancellation(
+    app: AppHandle,
+    request: SetCourseCancellationRequest,
+) -> Result<Mutation<bool>, CalendarError> {
+    calendar_mutation(app, move |store| store.set_cancellation(request)).await
+}
+
+#[tauri::command]
+pub async fn set_course_reminder_enabled(
+    app: AppHandle,
+    request: SetCourseReminderRequest,
+) -> Result<Mutation<bool>, CalendarError> {
+    calendar_mutation(app, move |store| store.set_course_reminder(request)).await
+}
 
 // ---------- 数据 ----------
 

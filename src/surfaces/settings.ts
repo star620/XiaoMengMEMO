@@ -12,6 +12,9 @@ import { subscribe } from "../shared/events";
 import { NOTE_COLORS } from "../shared/colors";
 import { hideCurrent } from "../shared/window";
 import { applyTheme } from "../shared/theme";
+import { importScheduleFile, loadCalendar, saveSemester } from "../shared/calendar-api";
+import { startOfWeek, toYmd } from "../shared/calendar";
+import type { Semester } from "../shared/calendar";
 import type { Settings } from "../shared/types";
 
 /** 版本号由 vite.config.ts 从 package.json 注入，避免两处手改不同步 */
@@ -46,22 +49,15 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     "</div>" +
     '<div class="xm-row"><div class="xm-row__label">提醒声音</div>' +
     '<button class="xm-switch" type="button" role="switch" aria-checked="0" aria-label="提醒声音" data-act="reminder-sound"></button>' +
-    "</div>" +
+    "</div></section>" +
+    '<section class="xm-settings__group">' +
+    '<h3 class="xm-settings__group-title">外观与新建</h3>' +
     '<div class="xm-row"><div class="xm-row__label">纸色</div>' +
     '<div class="xm-seg" role="group" aria-label="纸色" data-act="theme">' +
     '<button class="xm-seg__item" type="button" data-theme="auto">跟随时间</button>' +
     '<button class="xm-seg__item" type="button" data-theme="day">浅色</button>' +
     '<button class="xm-seg__item" type="button" data-theme="night">深色</button>' +
     "</div></div>" +
-    '<div class="xm-row"><div class="xm-row__label">大小切换' +
-    "<small>直接跳最稳、最快；柔光先把纸盖一下再淡开，每次多约 0.2 秒。</small></div>" +
-    '<div class="xm-seg" role="group" aria-label="大小切换" data-act="size-feel">' +
-    '<button class="xm-seg__item" type="button" data-feel="snap">直接跳</button>' +
-    '<button class="xm-seg__item" type="button" data-feel="veil">柔光</button>' +
-    "</div></div>" +
-    "</section>" +
-    '<section class="xm-settings__group">' +
-    '<h3 class="xm-settings__group-title">新建便签</h3>' +
     '<div class="xm-row"><div class="xm-row__label">默认配色</div>' +
     '<div class="xm-colors" role="group" aria-label="默认配色" data-act="colors"></div>' +
     "</div>" +
@@ -71,42 +67,64 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     '<button class="xm-seg__item" type="button" data-scale="1">中</button>' +
     '<button class="xm-seg__item" type="button" data-scale="1.15">大</button>' +
     "</div></div>" +
-    '<div class="xm-row"><div class="xm-row__label">Markdown 排版</div>' +
-    '<button class="xm-switch" type="button" role="switch" aria-checked="0" aria-label="Markdown 排版" data-act="markdown"></button>' +
+    '<div class="xm-row"><div class="xm-row__label">识别 Markdown 格式</div>' +
+    '<button class="xm-switch" type="button" role="switch" aria-checked="0" aria-label="识别 Markdown 格式" data-act="markdown"></button>' +
     "</div>" +
+    '<details class="xm-settings__advanced"><summary>高级</summary>' +
+    '<div class="xm-row"><div class="xm-row__label">便签展开动画' +
+    "<small>柔光过渡约 0.2 秒。</small></div>" +
+    '<div class="xm-seg" role="group" aria-label="便签展开动画" data-act="size-feel">' +
+    '<button class="xm-seg__item" type="button" data-feel="snap">直接切换</button>' +
+    '<button class="xm-seg__item" type="button" data-feel="veil">柔光</button>' +
+    "</div></div></details>" +
     "</section>" +
     '<section class="xm-settings__group">' +
     '<h3 class="xm-settings__group-title">数据</h3>' +
     '<div class="xm-row"><div class="xm-row__label">数据文件夹' +
-    "<small>便签都在这里，复制走就是备份。</small></div>" +
+    "<small>复制走就是备份。</small></div>" +
     '<button class="xm-btn" type="button" data-act="data-folder">' + icons.folder + " 打开</button>" +
     "</div>" +
     '<div class="xm-row"><div class="xm-row__label">导出全部便签' +
-    "<small>在桌面建一个文件夹，里面是可读的 Markdown 和一份 json。</small></div>" +
+    "<small>导出 Markdown 和 json。</small></div>" +
     '<button class="xm-btn" type="button" data-act="export">' + icons.download + " 导出</button>" +
     "</div>" +
-    '<div class="xm-row"><div class="xm-row__label">备份文件' +
-    "<small>从导出的 json 里补回便签，同一条会跳过。</small></div>" +
-    '<button class="xm-btn" type="button" data-act="import-file">' + icons.restore + " 导入备份文件…</button>" +
-    "</div>" +
-    '<div class="xm-row"><div class="xm-row__label">从备份恢复' +
-    "<small>补回误删或丢掉的便签，不会覆盖现有的。</small></div>" +
-    '<button class="xm-btn" type="button" data-act="restore-backup" data-confirm="0">' + icons.restore + " 恢复</button>" +
-    "</div>" +
+    '<div class="xm-row xm-settings__restore"><div class="xm-row__label" id="xm-settings-restore-label">恢复便签' +
+    '<small id="xm-settings-restore-hint">只补缺失便签。</small></div>' +
+    '<div class="xm-settings__restore-actions" role="group" aria-labelledby="xm-settings-restore-label" aria-describedby="xm-settings-restore-hint">' +
+    '<button class="xm-btn" type="button" data-act="import-file">选择备份文件…</button>' +
+    '<button class="xm-btn" type="button" data-act="restore-backup" data-confirm="0">使用本机备份</button>' +
+    "</div></div>" +
+    "</section>" +
+    // 课程表：日历窗口的学期 / 课表来源。开学日期必须是周一，后端按周次算第几周。
+    '<section class="xm-settings__group" data-calendar-settings>' +
+    '<h3 class="xm-settings__group-title">课程表</h3>' +
+    '<div class="xm-row"><div class="xm-row__label">学期名称</div>' +
+    '<input class="xm-field" type="text" maxlength="30" data-cal="name" placeholder="例如：2026 秋季" autocomplete="off"></div>' +
+    '<div class="xm-row"><div class="xm-row__label">开学日期' +
+    "<small>必须是周一。</small></div>" +
+    '<input class="xm-field" type="date" data-cal="start"></div>' +
+    '<div class="xm-row"><div class="xm-row__label">总周数' +
+    "<small>1–60 周。</small></div>" +
+    '<input class="xm-field" type="number" min="1" max="60" step="1" data-cal="weeks" value="20"></div>' +
+    '<div class="xm-row"><div class="xm-row__label">导入课表' +
+    "<small>CSV / JSON。</small></div>" +
+    '<button class="xm-btn" type="button" data-act="import-schedule">' + icons.download + " 导入课表…</button></div>" +
+    '<div class="xm-row"><div class="xm-row__label">当前学期</div>' +
+    '<span class="xm-settings__hint" data-cal-status>正在读取…</span></div>' +
+    '<div class="xm-row"><div class="xm-row__label"></div>' +
+    '<button class="xm-btn xm-btn--primary" type="button" data-act="save-semester">保存学期</button></div>' +
     "</section>" +
     '<section class="xm-settings__group">' +
     '<h3 class="xm-settings__group-title">快捷键</h3>' +
-    '<div class="xm-row"><div class="xm-row__label">新建便签' +
-    "<small>按下后光标直接落在正文，可以马上打字。</small></div>" +
+    '<p class="xm-settings__key-hint">点键帽修改快捷键。</p>' +
+    '<div class="xm-row"><div class="xm-row__label">新建便签</div>' +
     // 键帽本身就是按钮：点一下进入"按下新组合"的捕获状态（契约 §12.4）
     '<button class="xm-kbd xm-kbd--edit" type="button" data-hotkey data-hotkey-edit="new" ' +
     'title="点一下，换一个组合" aria-label="新建便签快捷键，点一下修改">Ctrl + Shift + Space</button></div>' +
-    '<div class="xm-row"><div class="xm-row__label">打开面板' +
-    "<small>随时把便签列表叫出来。</small></div>" +
+    '<div class="xm-row"><div class="xm-row__label">打开面板</div>' +
     '<button class="xm-kbd xm-kbd--edit" type="button" data-hotkey data-hotkey-edit="panel" ' +
     'title="点一下，换一个组合" aria-label="打开面板快捷键，点一下修改">Ctrl + Alt + M</button></div>' +
-    '<div class="xm-row"><div class="xm-row__label">快速记录' +
-    "<small>在任何地方按一下，弹出一张小纸。</small></div>" +
+    '<div class="xm-row"><div class="xm-row__label">快速记录</div>' +
     '<button class="xm-kbd xm-kbd--edit" type="button" data-hotkey data-hotkey-edit="quick" ' +
     'title="点一下，换一个组合" aria-label="快速记录快捷键，点一下修改">Ctrl + Alt + Space</button></div>' +
     '<div class="xm-row"><div class="xm-row__label">保存当前便签</div>' +
@@ -138,6 +156,11 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   const guideEl = query<HTMLElement>(body, "[data-guide]");
   const guideBtn = query<HTMLButtonElement>(body, '[data-act="guide"]');
   const toastEl = query<HTMLElement>(body, ".xm-toast");
+  const calNameEl = query<HTMLInputElement>(body, '[data-cal="name"]');
+  const calStartEl = query<HTMLInputElement>(body, '[data-cal="start"]');
+  const calWeeksEl = query<HTMLInputElement>(body, '[data-cal="weeks"]');
+  const calStatusEl = query<HTMLElement>(body, "[data-cal-status]");
+  const restoreButtons = body.querySelectorAll<HTMLButtonElement>(".xm-settings__restore-actions button");
 
   // 圆点用 JS 生成，省掉六段重复 HTML
   dotsEl.innerHTML = NOTE_COLORS.map(
@@ -158,6 +181,10 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   /** 新手引导是否展开 */
   let guideOpen = false;
   let toastTimer = 0;
+  /** 日历快照的 revision；保存学期 / 导入课表都靠它做乐观并发 */
+  let calendarRevision = 0;
+  /** 浏览器预览里没有真实后端，课程表只读不写 */
+  let calendarDemo = true;
   /** 正在录制哪一颗键帽（null = 没在录制）；此时键帽显示"按下新的组合…" */
   let captureTarget: HTMLButtonElement | null = null;
   /** 当前录制的设置字段 */
@@ -278,6 +305,134 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     } catch (error) {
       console.error("读取设置失败", error);
       toast("读取失败");
+    }
+  }
+
+  // ---------- 课程表 ----------
+  function setCalStatus(text: string): void {
+    calStatusEl.textContent = text;
+  }
+
+  /** 表单 → Semester；有任何一项不合法就 toast 并返回 null。 */
+  function readSemesterForm(): Semester | null {
+    const name = calNameEl.value.trim();
+    if (!name) {
+      toast("先给学期起个名字");
+      calNameEl.focus();
+      return null;
+    }
+    const startDate = calStartEl.value;
+    const date = new Date(startDate + "T12:00:00");
+    if (!startDate || Number.isNaN(date.getTime())) {
+      toast("开学日期还没选");
+      calStartEl.focus();
+      return null;
+    }
+    if (date.getDay() !== 1) {
+      toast("开学日期要选周一");
+      calStartEl.focus();
+      return null;
+    }
+    const totalWeeks = Math.round(Number(calWeeksEl.value));
+    if (!Number.isFinite(totalWeeks) || totalWeeks < 1 || totalWeeks > 60) {
+      toast("总周数填 1–60");
+      calWeeksEl.focus();
+      return null;
+    }
+    return { name, startDate, totalWeeks };
+  }
+
+  async function loadSemester(): Promise<void> {
+    try {
+      const loaded = await loadCalendar();
+      calendarRevision = loaded.revision;
+      calendarDemo = loaded.demo;
+      const semester = loaded.semester;
+      if (semester) {
+        calNameEl.value = semester.name;
+        calStartEl.value = semester.startDate;
+        calWeeksEl.value = String(semester.totalWeeks);
+        setCalStatus(
+          semester.name +
+            " · 第 1–" +
+            semester.totalWeeks +
+            " 周 · " +
+            loaded.data.courses.length +
+            " 门课",
+        );
+      } else {
+        calStartEl.value = toYmd(startOfWeek(new Date()));
+        setCalStatus(calendarDemo ? "浏览器预览：课程表只读" : "还没有设置学期，先填好再保存。");
+      }
+    } catch (error) {
+      console.error("读取课程表失败", error);
+      setCalStatus("读取失败，稍后再试。");
+    }
+  }
+
+  async function saveSemesterForm(): Promise<void> {
+    const semester = readSemesterForm();
+    if (!semester) return;
+    if (calendarDemo) {
+      toast("浏览器预览里只读，桌面版才能保存");
+      return;
+    }
+    const btn = query<HTMLButtonElement>(body, '[data-act="save-semester"]');
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      calendarRevision = await saveSemester(semester, calendarRevision);
+      toast("学期已保存");
+      await loadSemester();
+    } catch (error) {
+      console.error("保存学期失败", error);
+      const raw = error instanceof Error ? error.message : String(error ?? "");
+      if (/revision|expected|冲突|版本/i.test(raw)) {
+        await loadSemester();
+        toast("日历在别处更新过，已重新载入，再保存一次");
+      } else {
+        toast("保存失败：" + errorBrief(error));
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function importSchedule(): Promise<void> {
+    const semester = readSemesterForm();
+    if (!semester) return;
+    if (calendarDemo) {
+      toast("浏览器预览里不能导入，桌面版才可以");
+      return;
+    }
+    const btn = query<HTMLButtonElement>(body, '[data-act="import-schedule"]');
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = "正在导入…";
+    try {
+      const result = await importScheduleFile(calendarRevision, semester);
+      if (!result) return; // 用户取消选文件
+      calendarRevision = result.revision;
+      toast(
+        "导入 " +
+          result.added +
+          " 门，更新 " +
+          result.updated +
+          " 门，跳过 " +
+          result.skipped +
+          " 行",
+      );
+      await loadSemester();
+      if (result.rejected > 0) {
+        setCalStatus("有 " + result.rejected + " 行没认出来，检查一下课表格式。");
+        if (result.issues[0]) toast(result.issues[0]);
+      }
+    } catch (error) {
+      console.error("导入课表失败", error);
+      toast("导入失败：" + errorBrief(error));
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = icons.download + " 导入课表…";
     }
   }
 
@@ -503,18 +658,18 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
       const btn = target as HTMLButtonElement;
       void (async () => {
         if (btn.disabled) return;
-        btn.disabled = true;
-        btn.textContent = "导入中…";
+        restoreButtons.forEach((button) => { button.disabled = true; });
+        btn.textContent = "恢复中…";
         try {
           const result = await api.importNotesFile();
           if (!result) return;
-          toast("导入 " + result.imported + " 条，跳过 " + result.skipped + " 条");
+          toast("已恢复 " + result.imported + " 条，跳过 " + result.skipped + " 条");
         } catch (error) {
           console.error("导入备份失败", error);
-          toast("导入失败：" + errorBrief(error));
+          toast("恢复失败：" + errorBrief(error));
         } finally {
-          btn.disabled = false;
-          btn.innerHTML = icons.restore + " 导入备份文件…";
+          restoreButtons.forEach((button) => { button.disabled = false; });
+          btn.textContent = "选择备份文件…";
         }
       })();
       return;
@@ -527,17 +682,17 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
         if (btn.disabled) return;
         if (btn.dataset.confirm !== "1") {
           btn.dataset.confirm = "1";
-          btn.textContent = "确认恢复？";
+          btn.textContent = "确认使用本机备份";
           window.setTimeout(() => {
             if (btn.isConnected && btn.dataset.confirm === "1") {
               btn.dataset.confirm = "0";
-              btn.innerHTML = icons.restore + " 恢复";
+              btn.textContent = "使用本机备份";
             }
           }, 5000);
           return;
         }
         btn.dataset.confirm = "0";
-        btn.disabled = true;
+        restoreButtons.forEach((button) => { button.disabled = true; });
         btn.textContent = "正在恢复…";
         try {
           const count = await api.restoreFromBackup();
@@ -547,13 +702,21 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
           const msg = error instanceof Error ? error.message : String(error ?? "");
           toast(msg.includes("备份") ? "还没有备份文件" : "恢复失败");
         } finally {
-          btn.disabled = false;
-          btn.innerHTML = icons.restore + " 恢复";
+          restoreButtons.forEach((button) => { button.disabled = false; });
+          btn.textContent = "使用本机备份";
         }
       })();
       return;
     }
 
+    if (act === "save-semester") {
+      void saveSemesterForm();
+      return;
+    }
+    if (act === "import-schedule") {
+      void importSchedule();
+      return;
+    }
     if (act === "guide") {
       guideOpen = !guideOpen;
       sync();
@@ -589,6 +752,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
 
   // ---------- 启动 ----------
   await load();
+  void loadSemester();
   // 设置窗是复用窗口（关掉只是藏起来），上次的滚动位置会留着；
   // 每次打开都从顶上开始，除非正展开着新手引导（那就把引导滚进视野）。
   requestAnimationFrame(() => {

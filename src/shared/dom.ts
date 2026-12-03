@@ -29,6 +29,14 @@ export function clamp(n: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, n));
 }
 
+/** 按视口定位 fixed 弹层，量完尺寸再把它夹在边距内。 */
+export function placePop(el: HTMLElement, x: number, y: number, bottomGap = 8): void {
+  el.hidden = false;
+  const { offsetWidth, offsetHeight } = el;
+  el.style.left = Math.round(Math.max(8, Math.min(x, window.innerWidth - offsetWidth - 8))) + "px";
+  el.style.top = Math.round(Math.max(8, Math.min(y, window.innerHeight - offsetHeight - bottomGap))) + "px";
+}
+
 /** 转义 HTML，避免用户输入被当成标签（例如面板摘要）。 */
 export function escapeHtml(text: string): string {
   return text
