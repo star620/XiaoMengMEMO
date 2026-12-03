@@ -1146,21 +1146,21 @@ fn show_calendar(app: &AppHandle) -> tauri::Result<()> {
                 CALENDAR_LABEL,
                 WebviewUrl::App("index.html?surface=calendar".into()),
             )
-        .title("小梦备忘录 · 日历")
-        .inner_size(width, height)
-        .center()
-        // 和面板/设置一致的无边框圆角纸窗：系统标题栏会与页内的「小梦备忘录 · 日历」
-        // 重复一条，视觉上像贴了两层标签。拖动、最小化、关闭都由页内顶栏自绘。
-        // 日历是固定版面，不提供缩放/最大化，避免月历和日程被拉变形。
-        .decorations(false)
-        .transparent(true)
-        // 无边框窗口开原生阴影会在纸面外留一圈透明边，影子交给前端 CSS。
-        .shadow(false)
-        .resizable(false)
-        .maximizable(false)
-        .visible(false)
-        .additional_browser_args(WEBVIEW_ARGS)
-        .build()?
+            .title("小梦备忘录 · 日历")
+            .inner_size(width, height)
+            .center()
+            // 和面板/设置一致的无边框圆角纸窗：系统标题栏会与页内的「小梦备忘录 · 日历」
+            // 重复一条，视觉上像贴了两层标签。拖动、最小化、关闭都由页内顶栏自绘。
+            // 日历是固定版面，不提供缩放/最大化，避免月历和日程被拉变形。
+            .decorations(false)
+            .transparent(true)
+            // 无边框窗口开原生阴影会在纸面外留一圈透明边，影子交给前端 CSS。
+            .shadow(false)
+            .resizable(false)
+            .maximizable(false)
+            .visible(false)
+            .additional_browser_args(WEBVIEW_ARGS)
+            .build()?
         }
     };
     // 已存在的窗口也按当前显示器工作区收一下，分辨率/缩放在运行中改变时不会留半截在屏幕外。

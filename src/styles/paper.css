@@ -883,6 +883,23 @@
   box-shadow: inset 0 0 0 1px rgba(180, 130, 30, 0.32);
 }
 
+/* 有新版本时，设置齿轮右上角点一颗小圆点：不弹窗，看到再点。 */
+.xm-btn[data-update="1"] {
+  position: relative;
+}
+.xm-btn[data-update="1"]::after {
+  content: "";
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--xm-accent);
+  box-shadow: 0 0 0 2px var(--xm-sheet-a);
+  pointer-events: none;
+}
+
 /* 幽灵按钮：没有底色，只有文字，用于弹层里的小快捷项 */
 .xm-btn--ghost {
   padding: 4px 8px;

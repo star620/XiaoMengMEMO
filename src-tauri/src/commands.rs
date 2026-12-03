@@ -412,6 +412,45 @@ pub async fn open_settings(app: AppHandle) -> Result<(), String> {
     windows::open_settings(&app).map(|_| ())
 }
 
+/// 打开 GitHub 的版本页面。
+///
+/// 只接受纯数字和点组成的版本号（例如 0.2.13），URL 由 Rust 自己拼，
+/// 前端传不进来任意链接，也就没有命令注入的口子。版本为空时打开 latest。
+#[tauri::command]
+pub fn open_release_page(version: Option<String>) -> Result<(), String> {
+    let tag = version
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 24
+                && value.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+        })
+        .map(|value| format!("v{value}"));
+    let url = match tag {
+        Some(tag) => format!("https://github.com/star620/XiaoMengMEMO/releases/tag/{tag}"),
+        None => "https://github.com/star620/XiaoMengMEMO/releases/latest".to_string(),
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // rundll32 直接把 URL 交给默认浏览器，不经过 cmd，避免 & 之类字符被当成命令分隔符
+        std::process::Command::new("rundll32.exe")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(&url)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW，不闪黑框
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("打开浏览器失败：{err}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = url;
+        Err("暂时只支持 Windows。".to_string())
+    }
+}
+
 #[tauri::command]
 pub async fn open_quick(app: AppHandle) -> Result<(), String> {
     windows::open_quick(&app).map(|_| ())

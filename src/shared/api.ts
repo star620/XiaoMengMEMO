@@ -125,6 +125,9 @@ export const api = {
   importNotesFile: () => call<ImportResult | null>("import_notes_file"),
   openPanel: () => call<void>("open_panel"),
   openSettings: () => call<void>("open_settings"),
+  /** 打开 GitHub 的版本页面；只接受 x.y.z，URL 由后端拼 */
+  openReleasePage: (version?: string | null) =>
+    call<void>("open_release_page", { version: version ?? null }),
   /** 快速记录浮层（契约 §16.4；后端负责窗口置顶/聚焦） */
   openQuick: () => call<void>("open_quick"),
   closeQuick: () => call<void>("close_quick"),

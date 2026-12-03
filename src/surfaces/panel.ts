@@ -43,6 +43,7 @@ import type { DiffOp } from "../shared/diff";
 import { maskSecret, vaultCardRows, vaultTitle } from "../shared/vault";
 import { PINYIN_INITIAL } from "../shared/pinyin";
 import { clearUndo, publishUndo, readUndo, subscribeUndo, UNDO_TTL } from "../shared/undo";
+import { checkForUpdate } from "../shared/update";
 import type { PendingUndo } from "../shared/undo";
 import type { Note, TrashItem } from "../shared/types";
 
@@ -2668,6 +2669,13 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   // 连点设置时只发一次打开请求：后端建窗有约 0.3 秒的耗时，
   // 期间重复请求会被后端挡成“窗口正在打开”，面板这里也没必要跟着排队。
   let settingsOpening = false;
+  // 有新版本时在设置齿轮右上角点一颗小圆点：不弹窗打断，看到再点进去。
+  void checkForUpdate().then((status) => {
+    if (status.state !== "available") return;
+    settingsBtn.dataset.update = "1";
+    settingsBtn.title = "设置 · 有新版本 " + status.info.latest;
+    settingsBtn.setAttribute("aria-label", "设置，有新版本 " + status.info.latest);
+  });
   settingsBtn.addEventListener("click", () => {
     if (settingsOpening) return;
     settingsOpening = true;

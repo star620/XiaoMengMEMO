@@ -60,6 +60,7 @@
 - 修改记录：每张便签留最近 60 版，可看差异、可恢复
 - 回收站 30 天，删除后 5 秒内可撤销
 - 轻量 Markdown（可关）、导出 Markdown + JSON、从备份导入
+- 自动检查新版本：设置齿轮右上角的小圆点表示有新版本，进设置可打开 GitHub 下载页；只提示，不偷偷安装
 - 工具条默认收起：第一行只有「备忘 / 待办 / 更多」，筛选芯片也藏在「筛选」开关后面，面板第一屏直接是便签列表（记在本机，下次打开还是你上次的样子）
 - 带照片的便签在面板卡片上直接显示缩略图（最多 3 张，更多折成 `+N`）
 
@@ -138,8 +139,8 @@ tools/          图标生成、字体子集化、构建与调试脚本
 版本号改在 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 三处（设置页显示的版本由 `package.json` 在构建时自动注入，不用再手改前端），提交后打标签：
 
 ```powershell
-git tag v0.2.12
-git push origin v0.2.12
+git tag v0.2.13
+git push origin v0.2.13
 ```
 
 `.github/workflows/release.yml` 会在 Windows 上编译、打出便携 exe 与安装包、生成 `SHA256SUMS.txt`，并自动发一个 Release。想先验证构建而不发版，去 Actions 里手动运行一次 Release 工作流即可（产物在 Artifacts 里）。

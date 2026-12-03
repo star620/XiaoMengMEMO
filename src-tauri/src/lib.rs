@@ -453,6 +453,7 @@ pub fn run() {
             commands::restore_note_version,
             commands::open_panel,
             commands::open_settings,
+            commands::open_release_page,
             commands::open_quick,
             commands::close_quick,
             commands::import_notes_file,

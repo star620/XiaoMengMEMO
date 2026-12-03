@@ -781,7 +781,7 @@ mod tests {
         let created = save_event(&store, 0, input);
         let id = created.value.value.id;
         assert_eq!(created.value.revision, 1);
-        assert_eq!(created.change.unwrap().ids, [id.clone()]);
+        assert_eq!(created.change.unwrap().ids, vec![id.clone()]);
         let original = fs::read(temp.path(PRIMARY)).unwrap();
         assert!(!temp.path(BACKUP).exists());
         input = event("未排期", created.value.value.remind_at);

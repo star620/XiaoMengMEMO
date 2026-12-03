@@ -15,6 +15,8 @@ import { applyTheme } from "../shared/theme";
 import { importScheduleFile, loadCalendar, saveSemester } from "../shared/calendar-api";
 import { startOfWeek, toYmd } from "../shared/calendar";
 import type { Semester } from "../shared/calendar";
+import { checkForUpdate } from "../shared/update";
+import type { UpdateInfo, UpdateStatus } from "../shared/update";
 import type { Settings } from "../shared/types";
 
 /** 版本号由 vite.config.ts 从 package.json 注入，避免两处手改不同步 */
@@ -138,6 +140,9 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     '<h3 class="xm-settings__group-title">关于</h3>' +
     '<div class="xm-row"><div class="xm-row__label">小梦备忘录 · 版本 ' + APP_VERSION +
     "<small>数据只在本机。</small></div></div>" +
+    '<div class="xm-row"><div class="xm-row__label">版本更新' +
+    "<small data-update-status>启动时自动检查</small></div>" +
+    '<button class="xm-btn" type="button" data-act="update">检查更新</button></div>' +
     '<div class="xm-row"><div class="xm-row__label">新手引导</div>' +
     '<button class="xm-btn" type="button" data-act="guide">查看引导</button></div>' +
     '<div class="xm-row"><div class="xm-row__label">面板</div>' +
@@ -160,6 +165,8 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   const calStartEl = query<HTMLInputElement>(body, '[data-cal="start"]');
   const calWeeksEl = query<HTMLInputElement>(body, '[data-cal="weeks"]');
   const calStatusEl = query<HTMLElement>(body, "[data-cal-status]");
+  const updateStatusEl = query<HTMLElement>(body, "[data-update-status]");
+  const updateBtn = query<HTMLButtonElement>(body, '[data-act="update"]');
   const restoreButtons = body.querySelectorAll<HTMLButtonElement>(".xm-settings__restore-actions button");
 
   // 圆点用 JS 生成，省掉六段重复 HTML
@@ -197,6 +204,49 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     toastTimer = window.setTimeout(() => {
       toastEl.dataset.show = "0";
     }, 1400);
+  }
+
+  /** 已发现的新版本；null 表示当前就是最新（或还没查到） */
+  let updateInfo: UpdateInfo | null = null;
+  let updateChecking = false;
+
+  function renderUpdate(status: UpdateStatus): void {
+    if (status.state === "available") {
+      updateInfo = status.info;
+      updateStatusEl.textContent = "发现 " + status.info.latest;
+      updateBtn.textContent = "查看更新";
+      updateBtn.dataset.mode = "open";
+      return;
+    }
+    updateInfo = null;
+    updateBtn.dataset.mode = "check";
+    if (status.state === "latest") {
+      updateStatusEl.textContent = "已是最新版本";
+      updateBtn.textContent = "检查更新";
+    } else {
+      updateStatusEl.textContent = "暂时检查不到";
+      updateBtn.textContent = "重试";
+    }
+  }
+
+  /** force=false 用于打开设置时的静默检查；失败不打扰用户 */
+  async function runUpdateCheck(force: boolean): Promise<void> {
+    if (updateChecking) return;
+    updateChecking = true;
+    if (force) {
+      updateBtn.disabled = true;
+      updateStatusEl.textContent = "正在检查…";
+    }
+    const status = await checkForUpdate({ force });
+    updateChecking = false;
+    updateBtn.disabled = false;
+    // 静默检查失败时保留“启动时自动检查”，不把设置页变成报错现场
+    if (!force && status.state === "error") return;
+    renderUpdate(status);
+    if (!force) return;
+    if (status.state === "available") toast("发现新版本 " + status.info.latest);
+    else if (status.state === "latest") toast("已经是最新版本");
+    else toast(status.message);
   }
 
   /** 失败原因压缩成一句能看懂的短话（toast 放不下整段报错） */
@@ -717,6 +767,23 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
       void importSchedule();
       return;
     }
+    if (act === "update") {
+      if (updateInfo) {
+        const version = updateInfo.latest;
+        void (async () => {
+          try {
+            await api.openReleasePage(version);
+            toast("已在浏览器打开");
+          } catch (error) {
+            console.error("打开版本页面失败", error);
+            toast("打开浏览器失败");
+          }
+        })();
+      } else {
+        void runUpdateCheck(true);
+      }
+      return;
+    }
     if (act === "guide") {
       guideOpen = !guideOpen;
       sync();
@@ -753,6 +820,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   // ---------- 启动 ----------
   await load();
   void loadSemester();
+  void runUpdateCheck(false);
   // 设置窗是复用窗口（关掉只是藏起来），上次的滚动位置会留着；
   // 每次打开都从顶上开始，除非正展开着新手引导（那就把引导滚进视野）。
   requestAnimationFrame(() => {
