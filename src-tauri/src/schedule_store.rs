@@ -20,6 +20,7 @@ const BACKUP: &str = "schedule.bak.json";
 const IMPORT_BACKUP_PREFIX: &str = "schedule-import-";
 const IMPORT_BACKUP_LIMIT: usize = 20;
 const COURSE_LEAD_MS: i64 = 15 * 60 * 1000;
+const COURSE_GRACE_MS: i64 = 30 * 60 * 1000;
 
 pub struct ScheduleStore {
     dir: Option<PathBuf>,
@@ -49,8 +50,27 @@ pub fn emit_change(app: &AppHandle, change: Option<CalendarChanged>) {
 
 #[derive(Debug, Default)]
 pub struct ReminderBatch {
-    pub events: Vec<String>,
-    pub courses: Vec<String>,
+    pub event: Option<EventReminder>,
+    pub courses: Option<CourseReminders>,
+}
+
+impl ReminderBatch {
+    pub fn is_empty(&self) -> bool {
+        self.event.is_none() && self.courses.is_none()
+    }
+}
+
+#[derive(Debug)]
+pub struct EventReminder {
+    pub id: String,
+    pub remind_at: i64,
+    pub title: String,
+}
+
+#[derive(Debug)]
+pub struct CourseReminders {
+    pub start_at: i64,
+    pub titles: Vec<String>,
 }
 
 impl ScheduleStore {
@@ -444,62 +464,79 @@ impl ScheduleStore {
         )
     }
 
+    /// 领取仅返回通知身份，由唯一的扫描线程发送后确认。
     pub fn claim_reminders<Tz: TimeZone>(
         &self,
         now: impl FnOnce() -> DateTime<Tz>,
         on_unmapped_time: impl FnMut(CalendarDate, &'static str),
-    ) -> Result<Commit<ReminderBatch>, CalendarError> {
+    ) -> Result<ReminderBatch, CalendarError> {
         self.with_state(|state| {
             let now = now();
             let now_ms = now.timestamp_millis();
-            let due: Vec<_> = state
+            // 每轮只派发最早的一条日历便签，避免唤醒时集中喷出积压通知。
+            let event = state
                 .file
                 .events
                 .iter()
-                .enumerate()
-                .filter(|(_, event)| !event.done && event.remind_at.is_some_and(|at| at <= now_ms))
-                .collect();
-            let upcoming = if state.file.course_reminders.enabled {
-                next_courses(&state.file, &now, on_unmapped_time).filter(|next| {
-                    next.start_at - now_ms <= COURSE_LEAD_MS
-                        && state
-                            .file
-                            .course_reminders
-                            .last_notified_start_at
-                            .map_or(true, |at| next.start_at > at)
-                })
+                .filter(|event| !event.done)
+                .filter_map(|event| Some((event.remind_at?, event)))
+                .filter(|(at, _)| *at <= now_ms)
+                .min_by_key(|(at, event)| (*at, event.id.as_str()))
+                .map(|(remind_at, event)| EventReminder {
+                    id: event.id.clone(),
+                    remind_at,
+                    title: event.title.clone(),
+                });
+            let courses = if state.file.course_reminders.enabled {
+                let cutoff = now_ms - COURSE_GRACE_MS;
+                let earliest = state
+                    .file
+                    .course_reminders
+                    .last_notified_start_at
+                    .map_or(cutoff, |at| cutoff.max(at.saturating_add(1)));
+                next_courses(&state.file, &now, earliest, on_unmapped_time)
+                    .filter(|next| next.start_at - now_ms <= COURSE_LEAD_MS)
+                    .map(|next| CourseReminders {
+                        start_at: next.start_at,
+                        titles: next
+                            .courses
+                            .iter()
+                            .map(|course| {
+                                if course.location.trim().is_empty() {
+                                    course.name.clone()
+                                } else {
+                                    format!("{} · {}", course.name, course.location)
+                                }
+                            })
+                            .collect(),
+                    })
             } else {
                 None
             };
-            if due.is_empty() && upcoming.is_none() {
-                return Ok(Commit {
-                    value: ReminderBatch::default(),
-                    change: None,
-                });
-            }
+            Ok(ReminderBatch { event, courses })
+        })
+    }
+
+    pub fn acknowledge_reminders(
+        &self,
+        delivered: &ReminderBatch,
+    ) -> Result<Option<CalendarChanged>, CalendarError> {
+        self.with_state(|state| {
             let mut candidate = state.file.clone();
-            let mut batch = ReminderBatch::default();
             let mut ids = Vec::new();
-            for (index, event) in due {
-                candidate.events[index].remind_at = None;
-                batch.events.push(event.title.clone());
-                ids.push(event.id.clone());
+            if let Some(sent) = &delivered.event {
+                if let Some(event) = candidate.events.iter_mut().find(|event| {
+                    event.id == sent.id && !event.done && event.remind_at == Some(sent.remind_at)
+                }) {
+                    event.remind_at = None;
+                    ids.push(event.id.clone());
+                }
             }
-            if let Some(upcoming) = upcoming {
-                candidate.course_reminders.last_notified_start_at = Some(upcoming.start_at);
-                batch.courses.extend(upcoming.courses.iter().map(|course| {
-                    if course.location.trim().is_empty() {
-                        course.name.clone()
-                    } else {
-                        format!("{} · {}", course.name, course.location)
-                    }
-                }));
+            if let Some(sent) = &delivered.courses {
+                let last = &mut candidate.course_reminders.last_notified_start_at;
+                *last = Some(last.map_or(sent.start_at, |at| at.max(sent.start_at)));
             }
-            let change = self.persist(state, candidate, ChangeReason::EventReminderClaimed, ids)?;
-            Ok(Commit {
-                value: batch,
-                change,
-            })
+            self.persist(state, candidate, ChangeReason::EventReminderClaimed, ids)
         })
     }
 }
@@ -1152,7 +1189,7 @@ mod tests {
     }
 
     #[test]
-    fn reminder_claim_retries_and_deduplicates_across_restart_and_toggle() {
+    fn course_reminder_defaults_off_and_round_trips_without_cancelled_courses() {
         let temp = TempSchedule::new();
         let store = temp.store();
         let raw = json!({
@@ -1170,58 +1207,91 @@ mod tests {
             expected_revision,
             enabled,
         };
-        assert!(store
-            .claim_reminders(|| at, |_, _| {})
-            .unwrap()
-            .value
-            .courses
-            .is_empty());
+        assert!(!store.snapshot().unwrap().course_reminder_enabled);
+        assert!(store.claim_reminders(|| at, |_, _| {}).unwrap().is_empty());
         store.set_course_reminder(course_on(0, true)).unwrap();
+        assert!(store.snapshot().unwrap().course_reminder_enabled);
         assert!(store
             .claim_reminders(|| at - chrono::TimeDelta::milliseconds(1), |_, _| {})
             .unwrap()
-            .value
-            .courses
             .is_empty());
-        let courses = store.claim_reminders(|| at, |_, _| {}).unwrap();
-        assert_eq!(courses.value.courses, ["数学", "物理"]);
-        assert!(courses.change.is_none());
-        assert_eq!(store.snapshot().unwrap().revision, 1);
+        let claimed = store.claim_reminders(|| at, |_, _| {}).unwrap();
+        assert_eq!(claimed.courses.unwrap().titles, ["数学", "物理"]);
+        let restarted = temp.store();
+        assert!(restarted.snapshot().unwrap().course_reminder_enabled);
+        restarted.set_course_reminder(course_on(0, false)).unwrap();
+        assert!(!temp.store().snapshot().unwrap().course_reminder_enabled);
+    }
 
+    #[test]
+    fn late_course_delivery_retries_and_deduplicates_but_never_catches_up_on_another_day() {
+        use crate::calendar_reminder::send_batch;
+        let temp = TempSchedule::new();
+        let raw = json!({
+            "version":1, "semester":local_semester(),
+            "courses":[{"id":"a","name":"数学","day":1,"start_section":1,"end_section":1,"weeks":[14],"color":"blue"}],
+            "course_reminders":{"enabled":true}
+        });
+        fs::write(temp.path(PRIMARY), serde_json::to_vec(&raw).unwrap()).unwrap();
+        let store = temp.store();
+        let late = Utc.with_ymd_and_hms(2026, 11, 30, 8, 28, 0).unwrap();
+        let next_day = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        assert!(store
+            .claim_reminders(|| next_day, |_, _| {})
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .claim_reminders(|| late + chrono::TimeDelta::minutes(13), |_, _| {})
+            .unwrap()
+            .is_empty());
+        let first = store.claim_reminders(|| late, |_, _| {}).unwrap();
+        assert_eq!(first.courses.as_ref().unwrap().titles, ["数学"]);
+        assert!(send_batch(first, |_, _| false).is_empty());
+        let retry = store.claim_reminders(|| late, |_, _| {}).unwrap();
+        let delivered = send_batch(retry, |_, _| true);
+        assert!(store.acknowledge_reminders(&delivered).unwrap().is_none());
         let restarted = temp.store();
         assert!(restarted
-            .claim_reminders(|| at, |_, _| {})
+            .claim_reminders(|| late, |_, _| {})
             .unwrap()
-            .value
-            .courses
             .is_empty());
-        restarted.set_course_reminder(course_on(0, false)).unwrap();
-        restarted.set_course_reminder(course_on(1, true)).unwrap();
-        save_event(
-            &restarted,
-            2,
-            event("托盘提醒", Some(at.timestamp_millis())),
-        );
+    }
+
+    #[test]
+    fn event_delivery_failure_retries_same_identity_and_backlog_is_throttled() {
+        use crate::calendar_reminder::send_batch;
+        let temp = TempSchedule::new();
+        let store = temp.store();
+        let now = Utc.with_ymd_and_hms(2026, 11, 30, 8, 28, 0).unwrap();
+        let at = now.timestamp_millis() - 60_000;
+        let first = save_event(&store, 0, event("第一条", Some(at))).value.value;
+        let second = save_event(&store, 1, event("第二条", Some(at + 1)))
+            .value
+            .value;
+        let claimed = store.claim_reminders(|| now, |_, _| {}).unwrap();
+        assert_eq!(claimed.event.as_ref().unwrap().id, first.id);
+        assert!(send_batch(claimed, |_, _| false).is_empty());
+        let retry = store.claim_reminders(|| now, |_, _| {}).unwrap();
+        assert_eq!(retry.event.as_ref().unwrap().id, first.id);
+        let delivered = send_batch(retry, |_, _| true);
         fs::create_dir(temp.path("schedule.bak.json.tmp")).unwrap();
         assert_eq!(
-            restarted
-                .claim_reminders(|| at, |_, _| {})
-                .unwrap_err()
-                .code,
+            store.acknowledge_reminders(&delivered).unwrap_err().code,
             ErrorCode::BackupFailed
         );
-        assert!(restarted.snapshot().unwrap().events[0].remind_at.is_some());
+        assert_eq!(store.snapshot().unwrap().revision, 2);
         fs::remove_dir(temp.path("schedule.bak.json.tmp")).unwrap();
-        let claimed = restarted.claim_reminders(|| at, |_, _| {}).unwrap();
-        assert_eq!(claimed.value.events, ["托盘提醒"]);
-        assert!(claimed.value.courses.is_empty());
-        assert_eq!(claimed.change.unwrap().revision, 4);
-        assert!(temp
-            .store()
-            .claim_reminders(|| at, |_, _| {})
-            .unwrap()
-            .value
-            .events
-            .is_empty());
+        let change = store.acknowledge_reminders(&delivered).unwrap().unwrap();
+        assert_eq!((change.revision, change.ids), (3, vec![first.id]));
+        assert!(store.acknowledge_reminders(&delivered).unwrap().is_none());
+        assert_eq!(
+            temp.store()
+                .claim_reminders(|| now, |_, _| {})
+                .unwrap()
+                .event
+                .unwrap()
+                .id,
+            second.id
+        );
     }
 }

@@ -4,14 +4,14 @@
 //! - 写盘采用「临时文件 + rename」原子替换，避免崩溃/断电留下半个 JSON
 //! - 数据变化后 emit "notes-changed"，前端据此刷新
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use chrono::{Datelike, Days, Local, LocalResult, TimeZone, Timelike, Weekday};
+use chrono::{Datelike, Days, Local, LocalResult, NaiveTime, TimeDelta, TimeZone, Weekday};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
@@ -121,8 +121,15 @@ pub struct AppState {
     pub dirty: bool,
     /// 本次运行已经弹过提醒的便签 id，避免同一条提醒反复弹
     pub reminded: HashSet<String>,
+    reminder_overrides: HashMap<String, ReminderOverride>,
     /// 提醒窗口当前展示的便签 id
     pub current_reminder: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct ReminderOverride {
+    snoozed_until: Option<i64>,
+    clock_before_gap: Option<NaiveTime>,
 }
 
 /// 数据仓库。用 Mutex 保护，锁中毒时继续用内部数据（不让一次 panic 毁掉整个应用）
@@ -222,7 +229,10 @@ fn probe_writable(dir: &Path) -> Result<(), String> {
 impl Store {
     /// 打开数据仓库：读盘 → 校验 → 首次运行写一份默认数据
     pub fn open() -> Result<Store, String> {
-        let dir = data_dir();
+        Self::open_dir(data_dir())
+    }
+
+    fn open_dir(dir: PathBuf) -> Result<Store, String> {
         fs::create_dir_all(&dir).map_err(|err| format!("无法打开便签目录：{err}"))?;
         let notes_path = dir.join("notes.json");
         let bak_path = dir.join("notes.bak.json");
@@ -235,6 +245,7 @@ impl Store {
                 settings,
                 dirty: false,
                 reminded: HashSet::new(),
+                reminder_overrides: HashMap::new(),
                 current_reminder: None,
             }),
             dir,
@@ -248,15 +259,23 @@ impl Store {
             store.persist(&store.lock())?;
         }
         {
+            let state = store.lock();
             let mut trash = store.lock_trash();
             let cutoff = model::now_ms() - TRASH_KEEP_MS;
-            let mut retained = trash.clone();
-            retained.retain(|entry| entry.deleted_at > cutoff);
+            let active: HashSet<_> = state.notes.iter().map(|note| note.id.as_str()).collect();
+            // 两次原子替换之间中断时，活动区持有同一 ID 的原件。
+            let retained: Vec<_> = trash
+                .iter()
+                .filter(|entry| {
+                    entry.deleted_at > cutoff && !active.contains(entry.note.id.as_str())
+                })
+                .cloned()
+                .collect();
             if retained.len() != trash.len() {
-                match store.persist_trash(&retained) {
-                    Ok(()) => *trash = retained,
-                    Err(err) => log_line(format!("清理过期回收站失败：{err}")),
+                if let Err(err) = store.persist_trash(&retained) {
+                    log_line(format!("启动时清理回收站失败：{err}"));
                 }
+                *trash = retained;
             }
         }
         Ok(store)
@@ -337,50 +356,40 @@ impl Store {
     // ---------- 便签增删改 ----------
 
     /// 新建便签（at 是逻辑像素坐标，None 时由窗口层居中）
-    pub fn create_note(
+    pub fn create_note_with(
         &self,
-        app: &AppHandle,
-        kind: NoteKind,
-        at: Option<(f64, f64)>,
-    ) -> Result<Note, String> {
-        self.create_note_seeded(app, kind, at, None, true)
-    }
-
-    pub fn create_note_seeded(
-        &self,
-        app: &AppHandle,
         kind: NoteKind,
         at: Option<(f64, f64)>,
         seed: Option<NoteSeed>,
         show: bool,
+        prepare_window: impl FnOnce(&Note) -> Result<(), String>,
     ) -> Result<Note, String> {
-        let note = {
-            let mut committed = self.lock();
-            let mut state = committed.clone();
-            let settings = state.settings.clone();
-            let mut note = Note::new(
-                kind,
-                &settings.default_color,
-                settings.default_font_scale,
-                at,
-            );
-            if let Some(seed) = seed {
-                if kind != NoteKind::Memo
-                    || seed.title.chars().count() > 200
-                    || seed.content.chars().count() > 200_000
-                {
-                    return Err("目标便签无法完整保存这份内容。".into());
-                }
-                note.title = seed.title;
-                note.content = seed.content;
-                note.color = model::normalize_note_color(&seed.color);
+        let settings = self.settings();
+        let mut note = Note::new(
+            kind,
+            &settings.default_color,
+            settings.default_font_scale,
+            at,
+        );
+        if let Some(seed) = seed {
+            if kind != NoteKind::Memo
+                || seed.title.chars().count() > 200
+                || seed.content.chars().count() > 200_000
+            {
+                return Err("目标便签无法完整保存这份内容。".into());
             }
-            note.hidden = !show;
-            state.notes.push(note.clone());
-            self.commit(&mut committed, state)?;
-            note
-        };
-        self.emit_notes_changed(app);
+            note.title = seed.title;
+            note.content = seed.content;
+            note.color = model::normalize_note_color(&seed.color);
+        }
+        note.hidden = !show;
+        if show {
+            prepare_window(&note)?;
+        }
+        let mut state = self.lock();
+        let mut candidate = state.clone();
+        candidate.notes.push(note.clone());
+        self.commit_transaction(&mut state, candidate)?;
         Ok(note)
     }
 
@@ -450,6 +459,7 @@ impl Store {
             );
         if reminder_changed {
             candidate.reminded.remove(&saved.id);
+            candidate.reminder_overrides.remove(&saved.id);
         }
         candidate.notes[index] = saved.clone();
         let previous = previous.clone();
@@ -660,6 +670,7 @@ impl Store {
         let removed_note = state.notes[index].clone();
         let mut trash = self.lock_trash();
         let mut next_trash = trash.clone();
+        next_trash.retain(|entry| entry.note.id != id);
         next_trash.insert(
             0,
             TrashEntry {
@@ -671,12 +682,12 @@ impl Store {
         let mut candidate = state.clone();
         candidate.notes.remove(index);
         candidate.reminded.remove(id);
+        candidate.reminder_overrides.remove(id);
         if candidate.current_reminder.as_deref() == Some(id) {
             candidate.current_reminder = None;
         }
-        if let Err(err) = self.commit(&mut state, candidate) {
+        if let Err(err) = self.commit_transaction(&mut state, candidate) {
             if let Err(trash_err) = self.persist_trash(&trash) {
-                *trash = next_trash;
                 log_line(format!("回滚回收站失败：{trash_err}"));
             }
             return Err(err);
@@ -689,10 +700,13 @@ impl Store {
 
     /// 回收站列表（按删除时间倒序，只带摘要）
     pub fn list_trash(&self) -> Vec<TrashItem> {
+        let state = self.lock();
+        let active: HashSet<_> = state.notes.iter().map(|note| note.id.as_str()).collect();
         let mut trash = self.lock_trash();
         trash.sort_by_key(|entry| std::cmp::Reverse(entry.deleted_at));
         trash
             .iter()
+            .filter(|entry| !active.contains(entry.note.id.as_str()))
             .map(|entry| TrashItem {
                 id: entry.note.id.clone(),
                 kind: entry.note.kind,
@@ -721,25 +735,33 @@ impl Store {
             .iter()
             .position(|entry| entry.note.id == id)
             .ok_or_else(|| format!("回收站里没有这张便签：{id}"))?;
-        let mut note = trash[index].note.clone();
+        let mut next_trash = trash.clone();
+        let entry = next_trash.remove(index);
+        if let Some(note) = state.notes.iter().find(|note| note.id == id) {
+            self.persist_trash(&next_trash)?;
+            *trash = next_trash;
+            return Ok(note.clone());
+        }
+        let mut note = entry.note;
         note.hidden = false;
         note.pinned = false;
         note.updated_at = model::now_ms();
-        // 理论上 id 不会撞车；真撞上就换个新 id，别让两张便签共用一个窗口
-        if state.notes.iter().any(|existing| existing.id == note.id) {
-            note.id = model::new_id("note");
-        }
         let mut candidate = state.clone();
         candidate.notes.push(note.clone());
-        self.commit(&mut state, candidate)?;
-        let mut next_trash = trash.clone();
-        next_trash.remove(index);
+        let before =
+            fs::read(&self.notes_path).map_err(|err| format!("读取恢复前的便签失败：{err}"))?;
+        let data = Self::encode_state(&candidate)?;
+        self.write_transaction_notes(&data)?;
         if let Err(err) = self.persist_trash(&next_trash) {
-            // 主文件已经恢复；保留回收项，内存与磁盘保持一致。
-            log_line(format!("恢复便签后清理回收站失败：{err}"));
-        } else {
-            *trash = next_trash;
+            if let Err(rollback) = self.write_transaction_notes(&before) {
+                // 双重写失败：保留原内存，刷盘再试；启动时也会对账。
+                state.dirty = true;
+                log_line(format!("回滚恢复前的便签失败：{rollback}"));
+            }
+            return Err(err);
         }
+        *trash = next_trash;
+        self.publish_commit(&mut state, candidate, &data);
         Ok(note)
     }
 
@@ -1112,7 +1134,10 @@ impl Store {
         let bytes = read_optional(&self.bak_path)
             .map_err(|err| format!("无法读取备份：{err}"))?
             .ok_or("还没有本机备份。")?;
-        let snapshot = decode_snapshot(&bytes).map_err(|err| format!("备份无效：{err}"))?;
+        let mut snapshot: Snapshot =
+            serde_json::from_slice(&bytes).map_err(|err| format!("备份无效：{err}"))?;
+        deduplicate_note_ids(&mut snapshot.notes);
+        sanitize(&mut snapshot);
         let count = snapshot.notes.len();
         if count == 0 {
             return Ok(0);
@@ -1126,8 +1151,9 @@ impl Store {
         let mut candidate = state.clone();
         candidate.notes = snapshot.notes;
         candidate.reminded.clear();
+        candidate.reminder_overrides.clear();
         candidate.current_reminder = None;
-        self.commit(&mut state, candidate)?;
+        self.commit_transaction(&mut state, candidate)?;
         Ok(count)
     }
 
@@ -1135,6 +1161,10 @@ impl Store {
     /// 兼容三种格式：完整快照 {notes,settings}、便签数组 [..]、单张便签 {..}。
     /// 只导入便签，不覆盖当前设置；导入的便签一律显示出来（hidden=false）。
     pub fn import_notes(&self, app: &AppHandle, text: &str) -> Result<ImportResult, String> {
+        self.import_notes_with(text, || self.emit_notes_changed(app))
+    }
+
+    fn import_notes_with(&self, text: &str, notify: impl FnOnce()) -> Result<ImportResult, String> {
         let value: serde_json::Value = serde_json::from_str(text)
             .map_err(|err| format!("这个文件不是小梦备忘录的备份（不是合法 JSON）：{err}"))?;
 
@@ -1170,17 +1200,18 @@ impl Store {
                 return Err("备份含不支持的便签 ID。原数据已保留。".into());
             }
         }
-        // 复用启动时的清洗和从旧格式读取的默认值。
         let mut snapshot = Snapshot {
             notes,
             settings: Settings::default(),
             image_dir: String::new(),
         };
+        // 启动清洗会为重复 ID 分配新值，导入必须先按原 ID 去重。
+        let skipped = deduplicate_note_ids(&mut snapshot.notes);
         sanitize(&mut snapshot);
 
         let mut result = ImportResult {
             imported: 0,
-            skipped: 0,
+            skipped,
         };
         {
             let mut committed = self.lock();
@@ -1188,25 +1219,20 @@ impl Store {
             let mut seen: HashSet<String> =
                 state.notes.iter().map(|note| note.id.clone()).collect();
             for mut note in snapshot.notes {
-                if note.id.trim().is_empty() {
-                    note.id = model::new_id("note");
-                }
-                // 同一份文件里重复的 id 也只留第一条
-                if seen.contains(&note.id) {
+                if !seen.insert(note.id.clone()) {
                     result.skipped += 1;
                     continue;
                 }
                 note.hidden = false;
-                seen.insert(note.id.clone());
                 state.notes.push(note);
                 result.imported += 1;
             }
             if result.imported == 0 {
                 return Ok(result);
             }
-            self.commit(&mut committed, state)?;
+            self.commit_transaction(&mut committed, state)?;
         }
-        self.emit_notes_changed(app);
+        notify();
         Ok(result)
     }
 
@@ -1269,8 +1295,11 @@ impl Store {
             .iter()
             .find(|note| {
                 !note.reminder_done
-                    && note
-                        .reminder_at
+                    && state
+                        .reminder_overrides
+                        .get(&note.id)
+                        .and_then(|value| value.snoozed_until)
+                        .or(note.reminder_at)
                         .is_some_and(|reminder_at| reminder_at <= now)
                     && !state.reminded.contains(&note.id)
             })
@@ -1295,6 +1324,7 @@ impl Store {
             state.notes[index].reminder_done = false;
             state.notes[index].updated_at = model::now_ms();
             state.reminded.remove(id);
+            state.reminder_overrides.remove(id);
             self.commit(&mut committed, state)?;
         }
         self.emit_notes_changed(app);
@@ -1303,58 +1333,84 @@ impl Store {
 
     /// 稍后再提醒：顺延 minutes 分钟
     pub fn snooze_reminder(&self, app: &AppHandle, id: &str, minutes: i64) -> Result<(), String> {
-        let minutes = minutes.clamp(1, 24 * 60);
-        {
-            let mut committed = self.lock();
-            let mut state = committed.clone();
-            let index = self.index_of(&state, id)?;
-            state.notes[index].reminder_at = Some(model::now_ms() + minutes * 60_000);
-            state.notes[index].reminder_done = false;
-            state.notes[index].updated_at = model::now_ms();
-            state.reminded.remove(id);
-            self.commit(&mut committed, state)?;
-        }
+        self.snooze_reminder_at(id, minutes, model::now_ms())?;
         self.emit_notes_changed(app);
         Ok(())
     }
 
+    fn snooze_reminder_at(&self, id: &str, minutes: i64, now: i64) -> Result<(), String> {
+        let until = now + minutes.clamp(1, 24 * 60) * 60_000;
+        let mut committed = self.lock();
+        let index = self.index_of(&committed, id)?;
+        let note = &committed.notes[index];
+        if note.reminder_at.is_some()
+            && !note.reminder_done
+            && !model::normalize_repeat(&note.repeat).is_empty()
+        {
+            // 延后本次弹窗，持久化的 reminder_at 仍是原定周期。
+            committed
+                .reminder_overrides
+                .entry(id.to_owned())
+                .or_default()
+                .snoozed_until = Some(until);
+            committed.reminded.remove(id);
+            return Ok(());
+        }
+        let mut candidate = committed.clone();
+        candidate.notes[index].reminder_at = Some(until);
+        candidate.notes[index].reminder_done = false;
+        candidate.notes[index].updated_at = now;
+        candidate.reminded.remove(id);
+        candidate.reminder_overrides.remove(id);
+        self.commit(&mut committed, candidate)
+    }
+
     /// 知道了：不重复就标记已提醒；重复提醒则算出下一次并重新武装
     pub fn dismiss_reminder(&self, app: &AppHandle, id: &str) -> Result<(), String> {
-        {
-            let mut committed = self.lock();
-            let mut state = committed.clone();
-            let index = self.index_of(&state, id)?;
-            let note = &mut state.notes[index];
-            let repeat = model::normalize_repeat(&note.repeat);
-            if repeat.is_empty() {
-                // 普通提醒：时间保留，方便前端显示「已提醒过」
-                note.reminder_done = true;
-            } else {
-                let base = note.reminder_at.unwrap_or_else(model::now_ms);
-                match next_repeat_at(base, &repeat) {
-                    Some(next) => {
-                        // 重复提醒：写回下一次时间，重新变回「待提醒」
-                        note.reminder_at = Some(next);
-                        note.reminder_done = false;
-                    }
-                    None => {
-                        // 系统时间异常等极端情况：先标记已提醒，避免同一轮反复弹窗
-                        log_line(format!(
-                            "计算下一次重复提醒失败（id={id}，repeat={repeat}）"
-                        ));
-                        note.reminder_done = true;
-                    }
-                }
-            }
-            state.notes[index].updated_at = model::now_ms();
-            state.reminded.remove(id);
-            if state.current_reminder.as_deref() == Some(id) {
-                state.current_reminder = None;
-            }
-            self.commit(&mut committed, state)?;
-        }
+        self.dismiss_reminder_at(id, model::now_ms())?;
         self.emit_notes_changed(app);
         Ok(())
+    }
+
+    fn dismiss_reminder_at(&self, id: &str, now: i64) -> Result<(), String> {
+        let mut committed = self.lock();
+        let mut state = committed.clone();
+        let index = self.index_of(&state, id)?;
+        let clock = state
+            .reminder_overrides
+            .remove(id)
+            .and_then(|value| value.clock_before_gap);
+        let note = &mut state.notes[index];
+        let repeat = model::normalize_repeat(&note.repeat);
+        note.reminder_done = true;
+        if !repeat.is_empty() {
+            let base = note.reminder_at.unwrap_or(now);
+            if let Some((next, clock_before_gap)) =
+                next_repeat_after(&Local, base, now, &repeat, clock)
+            {
+                note.reminder_at = Some(next);
+                note.reminder_done = false;
+                if clock_before_gap.is_some() {
+                    state.reminder_overrides.insert(
+                        id.to_owned(),
+                        ReminderOverride {
+                            snoozed_until: None,
+                            clock_before_gap,
+                        },
+                    );
+                }
+            } else {
+                log_line(format!(
+                    "计算下一次重复提醒失败（id={id}，repeat={repeat}）"
+                ));
+            }
+        }
+        note.updated_at = now;
+        state.reminded.remove(id);
+        if state.current_reminder.as_deref() == Some(id) {
+            state.current_reminder = None;
+        }
+        self.commit(&mut committed, state)
     }
 
     // ---------- 内部工具 ----------
@@ -1393,6 +1449,25 @@ impl Store {
         Ok(())
     }
 
+    fn write_transaction_notes(&self, data: &[u8]) -> Result<(), String> {
+        write_atomic_unmeasured(&self.notes_path, data, false)
+            .map_err(|err| format!("写入数据失败：{err}"))
+    }
+
+    fn publish_commit(&self, state: &mut AppState, mut candidate: AppState, data: &[u8]) {
+        self.backup_daily(data);
+        self.snapshot_roll(data);
+        candidate.dirty = false;
+        *state = candidate;
+    }
+
+    fn commit_transaction(&self, state: &mut AppState, candidate: AppState) -> Result<(), String> {
+        let data = Self::encode_state(&candidate)?;
+        self.write_transaction_notes(&data)?;
+        self.publish_commit(state, candidate, &data);
+        Ok(())
+    }
+
     /// 回收站写盘（和 notes.json 一样用临时文件 + rename 原子替换）
     fn persist_trash(&self, items: &[TrashEntry]) -> Result<(), String> {
         let file = TrashFile {
@@ -1400,7 +1475,8 @@ impl Store {
         };
         let data =
             serde_json::to_vec_pretty(&file).map_err(|err| format!("序列化回收站失败：{err}"))?;
-        write_atomic(&self.trash_path, &data).map_err(|err| format!("写入回收站失败：{err}"))
+        write_atomic_unmeasured(&self.trash_path, &data, false)
+            .map_err(|err| format!("写入回收站失败：{err}"))
     }
 
     /// 启动时扫一次 backups/，把最近一份快照的时间记到内存。
@@ -1624,30 +1700,54 @@ fn trash_preview(note: &Note) -> String {
     flat.chars().take(60).collect()
 }
 
-/// 重复提醒的「下一次」：按本地时区、保留原来的时:分。
-/// daily = 次日，weekdays = 下一个工作日（周六/周日跳到周一），weekly = 7 天后。
-/// 算不出来（系统时间异常）时返回 None。
-pub fn next_repeat_at(from_ms: i64, repeat: &str) -> Option<i64> {
-    let base = Local.timestamp_millis_opt(from_ms).single()?;
-    let mut date = base.date_naive();
-    match repeat {
-        "daily" => date = date.succ_opt()?,
-        "weekdays" => loop {
-            date = date.succ_opt()?;
-            if !matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
-                break;
-            }
-        },
-        "weekly" => date = date.checked_add_days(Days::new(7))?,
+fn next_repeat_after<Tz: TimeZone>(
+    zone: &Tz,
+    from_ms: i64,
+    now_ms: i64,
+    repeat: &str,
+    clock_before_gap: Option<NaiveTime>,
+) -> Option<(i64, Option<NaiveTime>)> {
+    let step = match repeat {
+        "daily" | "weekdays" => 1,
+        "weekly" => 7,
         _ => return None,
+    };
+    let base = zone.timestamp_millis_opt(from_ms).single()?;
+    let now = zone.timestamp_millis_opt(now_ms).single()?;
+    let base_date = base.date_naive();
+    let clock = clock_before_gap.unwrap_or_else(|| base.time());
+    let elapsed_days = (now.date_naive() - base_date).num_days().max(0) as u64;
+    // 先跳过已过去的周期，再检查今天是否仍有未来的发生时刻。
+    let mut date = base_date.checked_add_days(Days::new((elapsed_days / step).max(1) * step))?;
+    loop {
+        if repeat != "weekdays" || !matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
+            if let Some((next, adjusted)) = resolve_repeat_clock(date.and_time(clock), |local| {
+                zone.from_local_datetime(&local)
+                    .earliest()
+                    .map(|date| date.timestamp_millis())
+            }) {
+                if next > now_ms {
+                    return Some((next, adjusted.then_some(clock)));
+                }
+            }
+        }
+        date = date.checked_add_days(Days::new(step))?;
     }
-    let naive = date.and_hms_opt(base.hour(), base.minute(), base.second())?;
-    match Local.from_local_datetime(&naive) {
-        LocalResult::Single(dt) => Some(dt.timestamp_millis()),
-        // 夏令时重叠 / 不存在：取近似值即可（本机没有夏令时，实际走不到）
-        LocalResult::Ambiguous(dt, _) => Some(dt.timestamp_millis()),
-        LocalResult::None => Some(from_ms + 24 * 60 * 60 * 1000),
+}
+
+fn resolve_repeat_clock(
+    requested: chrono::NaiveDateTime,
+    mut local_to_timestamp: impl FnMut(chrono::NaiveDateTime) -> Option<i64>,
+) -> Option<(i64, bool)> {
+    let mut local = requested;
+    while local.date() == requested.date() {
+        if let Some(at) = local_to_timestamp(local) {
+            return Some((at, local != requested));
+        }
+        // 夏令时跳过的时刻向后找到目标日期上的首个可用分钟。
+        local = local.checked_add_signed(TimeDelta::minutes(1))?;
     }
+    None
 }
 
 fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -1736,6 +1836,16 @@ fn load_data(notes_path: &Path, bak_path: &Path) -> Result<(Vec<Note>, Settings,
 }
 
 /// 清洗数据：补 id、修时间、拉回字号/尺寸，保证后端不会因为脏数据崩
+fn deduplicate_note_ids(notes: &mut Vec<Note>) -> usize {
+    let count = notes.len();
+    let mut seen = HashSet::new();
+    notes.retain(|note| {
+        let id = note.id.trim();
+        id.is_empty() || seen.insert(id.to_owned())
+    });
+    count - notes.len()
+}
+
 fn sanitize(snapshot: &mut Snapshot) {
     let now = model::now_ms();
     let mut seen: HashSet<String> = HashSet::new();
@@ -1821,12 +1931,12 @@ fn apply_window_geometry(note: &mut Note, rect: WindowState, record_size: bool) 
 /// 那会先把好数据截断，一旦写入中途失败就把用户数据写没了。
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let probe = crate::size_probe::write_begin(path);
-    let result = write_atomic_unmeasured(path, data);
+    let result = write_atomic_unmeasured(path, data, true);
     crate::size_probe::write_end(probe, result.is_ok());
     result
 }
 
-fn write_atomic_unmeasured(path: &Path, data: &[u8]) -> std::io::Result<()> {
+fn write_atomic_unmeasured(path: &Path, data: &[u8], keep_recovery: bool) -> std::io::Result<()> {
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -1835,11 +1945,17 @@ fn write_atomic_unmeasured(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    {
+    let stage = || -> io::Result<()> {
         let mut file = fs::File::create(&temp_path)?;
         file.write_all(data)?;
         // 先把数据刷到磁盘，再替换，断电也不会只剩空文件
-        file.sync_all()?;
+        file.sync_all()
+    };
+    if let Err(err) = stage() {
+        if !keep_recovery {
+            let _ = fs::remove_file(&temp_path);
+        }
+        return Err(err);
     }
 
     let mut last_err = None;
@@ -1857,6 +1973,10 @@ fn write_atomic_unmeasured(path: &Path, data: &[u8]) -> std::io::Result<()> {
     }
 
     let rename_err = last_err.expect("循环至少执行一次");
+    if !keep_recovery {
+        let _ = fs::remove_file(&temp_path);
+        return Err(rename_err);
+    }
     let recover_path = recover_path(path, &file_name);
     let saved = match fs::write(&recover_path, data) {
         Ok(()) => format!("最新数据已另存为 {}", recover_path.display()),
@@ -1982,6 +2102,7 @@ mod tests {
                 settings: Settings::default(),
                 dirty: false,
                 reminded: HashSet::new(),
+                reminder_overrides: HashMap::new(),
                 current_reminder: None,
             }),
             dir: dir.to_path_buf(),
@@ -2003,6 +2124,117 @@ mod tests {
         next.notes.push(note.clone());
         store.commit(&mut state, next)?;
         Ok(note)
+    }
+
+    #[test]
+    fn failed_import_keeps_bytes_and_never_notifies_or_flushes_candidate() {
+        let dir = temp_dir("failed-import");
+        let store = test_store(&dir);
+        let original =
+            save_fixture(&store, Note::new(NoteKind::Memo, "yellow", 1.0, None)).unwrap();
+        let before = fs::read(&store.notes_path).unwrap();
+        let incoming = Note::new(NoteKind::Memo, "pink", 1.0, None);
+        let blocker = dir.join("notes.json.tmp");
+        fs::create_dir(&blocker).unwrap();
+        let mut notifications = 0;
+        assert!(store
+            .import_notes_with(&serde_json::to_string(&incoming).unwrap(), || {
+                notifications += 1
+            })
+            .is_err());
+        fs::remove_dir(blocker).unwrap();
+        store.flush().unwrap();
+        assert_eq!(notifications, 0);
+        assert_eq!(store.all_notes()[0].id, original.id);
+        assert!(store.note(&incoming.id).is_none());
+        assert_eq!(fs::read(&store.notes_path).unwrap(), before);
+    }
+
+    #[test]
+    fn repeated_source_ids_are_skipped_on_each_import() {
+        let dir = temp_dir("duplicate-import");
+        let store = test_store(&dir);
+        let first = Note::new(NoteKind::Memo, "yellow", 1.0, None);
+        let mut duplicate = first.clone();
+        duplicate.id = format!(" {} ", first.id);
+        duplicate.title = "discard this duplicate".into();
+        let json = serde_json::to_string(&[first.clone(), duplicate]).unwrap();
+        let mut notifications = 0;
+        for expected in [(1, 1), (0, 2)] {
+            let result = store
+                .import_notes_with(&json, || notifications += 1)
+                .unwrap();
+            assert_eq!((result.imported, result.skipped), expected);
+        }
+        assert_eq!(notifications, 1);
+        let notes = store.all_notes();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].id, first.id);
+        assert_eq!(notes[0].title, first.title);
+    }
+
+    #[test]
+    fn trash_write_failure_keeps_delete_restore_and_empty_retryable() {
+        let dir = temp_dir("trash-transaction");
+        let store = test_store(&dir);
+        let note = save_fixture(&store, Note::new(NoteKind::Memo, "yellow", 1.0, None)).unwrap();
+        let blocker = dir.join("trash.json.tmp");
+        fs::create_dir(&blocker).unwrap();
+        assert!(store.delete_note_inner(&note.id).is_err());
+        assert!(store.note(&note.id).is_some());
+        assert!(store.list_trash().is_empty());
+        fs::remove_dir(&blocker).unwrap();
+        assert!(store.delete_note_inner(&note.id).unwrap());
+        let notes_before = fs::read(&store.notes_path).unwrap();
+        let trash_before = fs::read(&store.trash_path).unwrap();
+        fs::create_dir(&blocker).unwrap();
+        assert!(store.restore_note_inner(&note.id).is_err());
+        assert!(store.note(&note.id).is_none());
+        assert!(store.empty_trash().is_err());
+        assert_eq!(store.list_trash()[0].id, note.id);
+        assert_eq!(fs::read(&store.notes_path).unwrap(), notes_before);
+        assert_eq!(fs::read(&store.trash_path).unwrap(), trash_before);
+        fs::remove_dir(&blocker).unwrap();
+        assert_eq!(store.restore_note_inner(&note.id).unwrap().id, note.id);
+        assert!(store.list_trash().is_empty());
+        assert!(store.delete_note_inner(&note.id).unwrap());
+        assert_eq!(store.empty_trash().unwrap(), 1);
+        assert_eq!(store.empty_trash().unwrap(), 0);
+    }
+
+    #[test]
+    fn startup_reconciles_interrupted_trash_move_by_original_id() {
+        let dir = temp_dir("trash-reconcile");
+        let store = test_store(&dir);
+        let active = save_fixture(&store, Note::new(NoteKind::Memo, "yellow", 1.0, None)).unwrap();
+        let deleted = Note::new(NoteKind::Memo, "pink", 1.0, None);
+        store
+            .persist_trash(&[active.clone(), deleted.clone()].map(|note| TrashEntry {
+                note,
+                deleted_at: model::now_ms(),
+            }))
+            .unwrap();
+        let reopened = Store::open_dir(dir).unwrap();
+        assert!(reopened.note(&active.id).is_some());
+        assert_eq!(reopened.list_trash()[0].id, deleted.id);
+        assert_eq!(super::load_trash(&reopened.trash_path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn failed_window_prepare_never_commits_empty_note() {
+        let dir = temp_dir("failed-new-window");
+        let store = test_store(&dir);
+        let original =
+            save_fixture(&store, Note::new(NoteKind::Memo, "yellow", 1.0, None)).unwrap();
+        let before = fs::read(&store.notes_path).unwrap();
+        let result = store.create_note_with(NoteKind::Memo, None, None, true, |draft| {
+            assert!(store.note(&draft.id).is_none());
+            Err("injected window failure".into())
+        });
+        assert_eq!(result.unwrap_err(), "injected window failure");
+        assert_eq!(store.all_notes().len(), 1);
+        assert!(store.note(&original.id).is_some());
+        assert_eq!(fs::read(&store.notes_path).unwrap(), before);
     }
 
     #[test]
@@ -2404,6 +2636,8 @@ mod tests {
 
     #[test]
     fn 重复提醒的下一次按本地时区和星期计算() {
+        let next_repeat_at =
+            |at, repeat| next_repeat_after(&Local, at, at, repeat, None).map(|(next, _)| next);
         // 2026-11-13 是周五，09:30
         let friday = local_ms(2026, 11, 13, 9, 30);
         assert_eq!(
@@ -2433,6 +2667,59 @@ mod tests {
         );
         assert_eq!(next_repeat_at(friday, ""), None, "不重复没有下一次");
         assert_eq!(next_repeat_at(friday, "hourly"), None, "未知重复方式不处理");
+    }
+
+    #[test]
+    fn missed_daily_occurrences_are_skipped_and_snooze_preserves_clock() {
+        let dir = temp_dir("snooze-repeat-clock");
+        let store = test_store(&dir);
+        let mut note = Note::new(NoteKind::Memo, "yellow", 1.0, None);
+        note.repeat = "daily".into();
+        note.reminder_at = Some(local_ms(2026, 11, 10, 9, 30));
+        let note = save_fixture(&store, note).unwrap();
+        let wake = local_ms(2026, 11, 15, 13, 15);
+        assert_eq!(
+            store.take_due_reminder(wake).as_deref(),
+            Some(note.id.as_str())
+        );
+        assert_eq!(store.take_due_reminder(wake), None);
+        let before = fs::read(&store.notes_path).unwrap();
+        store.snooze_reminder_at(&note.id, 10, wake).unwrap();
+        assert_eq!(store.note(&note.id).unwrap().reminder_at, note.reminder_at);
+        assert_eq!(fs::read(&store.notes_path).unwrap(), before);
+        assert_eq!(store.take_due_reminder(wake + 599_999), None);
+        assert_eq!(
+            store.take_due_reminder(wake + 600_000).as_deref(),
+            Some(note.id.as_str())
+        );
+        store.dismiss_reminder_at(&note.id, wake + 600_000).unwrap();
+        let next = local_ms(2026, 11, 16, 9, 30);
+        assert_eq!(store.note(&note.id).unwrap().reminder_at, Some(next));
+        assert_eq!(store.take_due_reminder(next - 1), None);
+    }
+
+    #[test]
+    fn dst_gap_uses_first_valid_time_on_the_target_date() {
+        use chrono::{NaiveDate, Timelike, Utc};
+        let date = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
+        let requested = date.and_hms_opt(2, 30, 0).unwrap();
+        let at = resolve_repeat_clock(requested, |local| {
+            (local.hour() != 2).then(|| local.and_utc().timestamp_millis())
+        })
+        .unwrap();
+        assert!(at.1);
+        let resolved = Utc.timestamp_millis_opt(at.0).unwrap().naive_utc();
+        assert_eq!(resolved, date.and_hms_opt(3, 0, 0).unwrap());
+        let following =
+            next_repeat_after(&Utc, at.0, at.0, "weekly", Some(requested.time())).unwrap();
+        assert_eq!(
+            Utc.timestamp_millis_opt(following.0).unwrap().naive_utc(),
+            NaiveDate::from_ymd_opt(2026, 3, 15)
+                .unwrap()
+                .and_hms_opt(2, 30, 0)
+                .unwrap(),
+        );
+        assert!(following.1.is_none());
     }
 
     #[test]

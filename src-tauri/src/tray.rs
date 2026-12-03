@@ -280,10 +280,7 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
 
 /// 托盘里「新建」：建一条并打开窗口、聚焦，方便马上打字
 fn create_and_open(app: &AppHandle, kind: NoteKind) -> Result<(), String> {
-    let store = app.state::<Store>();
-    let note = store.create_note(app, kind, None)?;
-    windows::open_note_window(app, &note, true)?;
-    Ok(())
+    windows::create_note(app, kind, None, None, true).map(|_| ())
 }
 
 /// 托盘图标点击：左键单击打开面板

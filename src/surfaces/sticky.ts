@@ -61,7 +61,34 @@ export async function mount(root: HTMLElement, ctx: { noteId: string }): Promise
   root.textContent = "正在打开便签…";
 
   // ---------- 1. 取数据 ----------
-  const snapshot = await api.getSnapshot();
+  let snapshot = await api.getSnapshot();
+  if (isTauri() && new URLSearchParams(location.search).has("pending")
+    && !snapshot.notes.some((note) => note.id === ctx.noteId)) {
+    // 新建窗成功之后才提交便签；页面若先加载，订阅后再读一次以覆盖提交竞态。
+    let wake: () => void = () => {};
+    const ready = new Promise<void>((resolve) => { wake = resolve; });
+    const readWhenCommitted = async () => {
+      const next = await api.getSnapshot();
+      if (next.notes.some((note) => note.id === ctx.noteId)) {
+        snapshot = next;
+        wake();
+      }
+    };
+    const unlisten = await onAppEvent("notes-changed", () => {
+      void readWhenCommitted().catch((error) => console.warn("读取新建便签失败", error));
+    });
+    const timer = window.setTimeout(wake, 2500);
+    try {
+      await readWhenCommitted();
+      await ready;
+      if (!snapshot.notes.some((note) => note.id === ctx.noteId)) {
+        snapshot = await api.getSnapshot();
+      }
+    } finally {
+      window.clearTimeout(timer);
+      unlisten();
+    }
+  }
   let note = ctx.noteId ? snapshot.notes.find((n) => n.id === ctx.noteId) : undefined;
   if (!note && isTauri()) {
     root.textContent = "这张便签已不在当前列表。";

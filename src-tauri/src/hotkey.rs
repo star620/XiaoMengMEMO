@@ -174,24 +174,23 @@ fn on_hotkey_pressed(app: &AppHandle, trace: HotkeyTrace) {
     let app = app.clone();
     std::thread::spawn(move || {
         trace.log("worker_started");
-        let store = app.state::<Store>();
         let at = cursor_logical(&app);
         trace.log(format!("create_note begin at={at:?}"));
-        let note = match store.create_note(&app, NoteKind::Memo, at) {
-            Ok(note) => note,
+        let (note, window) = match windows::create_note(&app, NoteKind::Memo, at, None, true) {
+            Ok(result) => result,
             Err(err) => {
                 trace.log(format!("create_note failed: {err}"));
                 log_line(format!(
                     "快捷键新建便签失败（req={}）：{err}",
                     trace.request
                 ));
-                show_failure(&app, "这次没能保存便签，请稍后再试。\n具体原因已记入日志。");
+                show_failure(&app, "这次没能新建便签，请稍后再试。\n具体原因已记入日志。");
                 return;
             }
         };
         trace.log(format!("create_note done note={}", note.id));
-        match windows::open_note_window(&app, &note, true) {
-            Ok(window) => trace.log(format!(
+        if let Some(window) = window {
+            trace.log(format!(
                 "open_note done note={} visible={:?} minimized={:?} focused={:?} pos={:?} size={:?}",
                 note.id,
                 window.is_visible(),
@@ -199,15 +198,7 @@ fn on_hotkey_pressed(app: &AppHandle, trace: HotkeyTrace) {
                 window.is_focused(),
                 window.outer_position(),
                 window.inner_size()
-            )),
-            Err(err) => {
-                trace.log(format!("open_note failed note={}: {err}", note.id));
-                log_line(format!("快捷键打开便签窗口失败（req={}）：{err}", trace.request));
-                show_failure(
-                    &app,
-                    "便签已经记下了，这次没能显示出来。\n可以从托盘打开管理面板，找到刚才的便签。",
-                );
-            }
+            ));
         }
     });
 }

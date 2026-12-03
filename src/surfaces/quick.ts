@@ -1,6 +1,7 @@
 import { api } from "../shared/api";
 import { installDraftGuard } from "../shared/draft-guard";
 import { closeCurrent } from "../shared/window";
+import type { Note } from "../shared/types";
 
 /**
  * 快速记录浮层（契约 §16.4）。
@@ -40,6 +41,7 @@ export function mount(root: HTMLElement): void {
   const defaultHint = hint.textContent ?? "";
   let busy = false;
   let closing = false;
+  let savedNote: Note | undefined;
   installDraftGuard(root, () => {
     if (busy || (!closing && input.innerText.trim())) {
       throw new Error("快速记录还有未保存的内容，请先保存或取消。");
@@ -57,6 +59,7 @@ export function mount(root: HTMLElement): void {
 
   function setBusy(next: boolean): void {
     busy = next;
+    input.contentEditable = next ? "false" : "true";
     saveBtn.disabled = next;
     closeBtn.disabled = next;
     saveBtn.textContent = next ? "保存中…" : "记下来";
@@ -70,73 +73,65 @@ export function mount(root: HTMLElement): void {
       await api.closeQuick();
     } catch (error) {
       console.error("关闭快速记录失败", error);
-      try {
-        await closeCurrent();
-      } catch {
-        // 关不掉也不该卡住，后端窗口管理器会兜底
-      }
+      await closeCurrent();
+    } finally {
+      closing = false;
+    }
+  }
+
+  async function cancel(): Promise<void> {
+    if (busy || closing) return;
+    try {
+      await close();
+      savedNote = undefined;
+      input.textContent = "";
+    } catch (error) {
+      console.error("取消快速记录失败", error);
     }
   }
 
   async function save(): Promise<void> {
-    if (busy) return;
+    if (busy || closing) return;
     const content = input.innerText.replace(/\u00a0/g, " ").trim();
     if (!content) {
       // 空内容不建便签，直接关掉（契约 §16.4）
-      await close();
+      await cancel();
       return;
     }
     setBusy(true);
-    let createdId = "";
-    let savedOk = false;
     try {
-      const note = await api.createNote("memo");
-      createdId = note.id;
-      const saved = await api.saveNote({ ...note, content }, note);
-      savedOk = true;
-      await api.openNoteWindow(saved.id);
+      if (!savedNote) {
+        const { settings } = await api.getSnapshot();
+        savedNote = await api.createMemoCopy({ title: "", content, color: settings.default_color });
+      } else if (content !== savedNote.content) {
+        savedNote = await api.saveNote({ ...savedNote, content }, savedNote);
+      }
+      await api.openNoteWindow(savedNote.id);
       await close();
+      savedNote = undefined;
       input.textContent = "";
       setBusy(false);
     } catch (error) {
       console.error("快速记录保存失败", error);
-      // 先建后存失败会留下一张空纸：把刚建的便签删掉，别让面板里多一条垃圾。
-      if (createdId && !savedOk) {
-        try {
-          await api.deleteNote(createdId);
-        } catch (cleanupError) {
-          console.error("清理快速记录空便签失败", cleanupError);
-        }
-      }
       setBusy(false);
-      hint.textContent = createdId && !savedOk ? "没存上，已经撤掉了" : "没存上，再按一次 Enter 试试";
-      window.setTimeout(() => {
-        if (!busy) hint.textContent = defaultHint;
-      }, 2400);
+      hint.textContent = savedNote ? "已保存，再按一次 Enter 打开便签" : "没存上，再按一次 Enter 试试";
+      input.focus();
     }
   }
 
-  /**
-   * 后端把浮层藏起来而不是销毁，下次按快捷键会复用同一个窗口并派发 xm-quick-open。
-   * 这里必须把上次的输入和状态清干净，否则再打开还是旧文字、按钮还卡在"保存中"。
-   */
-  function resetForReopen(): void {
-    closing = false;
-    setBusy(false);
-    input.textContent = "";
-    hint.textContent = defaultHint;
+  function focusOnReopen(): void {
     requestAnimationFrame(() => {
       input.focus();
       placeCaretAtEnd();
     });
   }
-  window.addEventListener("xm-quick-open", resetForReopen);
+  window.addEventListener("xm-quick-open", focusOnReopen);
 
   input.addEventListener("keydown", (event) => {
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       event.preventDefault();
-      if (!busy) void close();
+      void cancel();
       return;
     }
     if (event.key === "Enter" && !event.shiftKey) {
@@ -153,7 +148,7 @@ export function mount(root: HTMLElement): void {
   });
 
   saveBtn.addEventListener("click", () => void save());
-  closeBtn.addEventListener("click", () => void close());
+  closeBtn.addEventListener("click", () => void cancel());
 
   requestAnimationFrame(() => {
     input.focus();

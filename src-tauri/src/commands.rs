@@ -235,14 +235,8 @@ pub async fn create_note(
     seed: Option<NoteSeed>,
     show: Option<bool>,
 ) -> Result<Note, String> {
-    let store = app.state::<Store>();
     let point = at.map(|point| (point.x, point.y));
-    let show = show.unwrap_or(true);
-    let note = store.create_note_seeded(&app, kind, point, seed, show)?;
-    if show {
-        windows::open_note_window(&app, &note, true)?;
-    }
-    Ok(note)
+    windows::create_note(&app, kind, point, seed, show.unwrap_or(true)).map(|(note, _)| note)
 }
 
 // ---------- 回收站 ----------

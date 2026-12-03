@@ -82,8 +82,7 @@ export function calendarErrorMessage(error: unknown): string {
 }
 
 export function isCalendarRevisionConflict(error: unknown): boolean {
-  if (error && typeof error === "object" && "code" in error) return error.code === "conflict";
-  return /revision|版本冲突|日历数据已更新/i.test(calendarErrorMessage(error));
+  return Boolean(error && typeof error === "object" && "code" in error && error.code === "conflict");
 }
 
 /** 后端还没有学期时给视图一个可渲染的占位学期；课程列表保持为空。 */
@@ -139,6 +138,7 @@ function mapSnapshot(value: RustCalendarSnapshot): CalendarLoad {
     semester: semester ?? fallbackSemester(today),
     courses: (value.courses ?? []).map(mapCourse),
     events: (value.events ?? []).map(mapEvent),
+    cancellations: (value.cancellations ?? []).map((entry) => ({ courseId: entry.course_id, date: entry.date })),
   };
   return {
     data,
@@ -321,6 +321,14 @@ export async function saveSemester(semester: Semester, expectedRevision: number)
   const result = await invoke<{ revision: number; changed: boolean; value: RustSemester }>(
     "save_calendar_semester",
     { request: { semester: mapSemesterToRust(semester), expected_revision: expectedRevision } },
+  );
+  return result.revision;
+}
+
+export async function setCourseReminderEnabled(enabled: boolean, expectedRevision: number): Promise<number> {
+  const result = await invoke<{ revision: number; changed: boolean; value: boolean }>(
+    "set_course_reminder_enabled",
+    { request: { enabled, expected_revision: expectedRevision } },
   );
   return result.revision;
 }

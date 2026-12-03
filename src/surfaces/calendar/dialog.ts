@@ -285,7 +285,7 @@ export interface EventDraft {
 export interface EventEditorOptions {
   event?: CalendarEvent;
   date: string;
-  onSave(draft: EventDraft): Promise<void>;
+  onSave(draft: EventDraft, initial: EventDraft): Promise<void>;
   onDelete?(): Promise<void>;
   onSaved?(): void;
   onDeleted?(): void;
@@ -347,6 +347,15 @@ export function openEventEditor(options: EventEditorOptions): void {
 
   let pickedColor = color;
   initialSnapshot = snapshot();
+  const initial: EventDraft = {
+    id: event?.id,
+    title: titleInput.value.trim(),
+    date: dateInput.value || null,
+    done: doneInput.checked,
+    color: pickedColor,
+    remindAt: doneInput.checked || !remindInput.value ? null : fromDateTimeLocalValue(remindInput.value),
+    note: noteInput.value.trim(),
+  };
   const swatches = Array.from(overlay.querySelectorAll<HTMLButtonElement>(".xm-cal-dialog__swatch"));
   swatches.forEach((swatch) => {
     swatch.addEventListener("click", () => {
@@ -398,7 +407,7 @@ export function openEventEditor(options: EventEditorOptions): void {
       remindAt: doneInput.checked ? null : remindAt,
       note,
     };
-    void runWrite(overlay, form, () => options.onSave(draft), () => close(options.onSaved), true);
+    void runWrite(overlay, form, () => options.onSave(draft, initial), () => close(options.onSaved), true);
   });
 
   titleInput.focus();

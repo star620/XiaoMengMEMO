@@ -33,6 +33,35 @@ export interface CalendarEvent {
   note: string;
 }
 
+export type CalendarEventFields = Omit<CalendarEvent, "id">;
+
+/** Rebase only fields changed in the editor onto the latest saved event. */
+export function mergeCalendarEventDraft(
+  current: CalendarEvent,
+  initial: CalendarEventFields,
+  draft: CalendarEventFields,
+): CalendarEvent {
+  return {
+    id: current.id,
+    title: draft.title === initial.title ? current.title : draft.title,
+    date: draft.date === initial.date ? current.date : draft.date,
+    done: draft.done === initial.done ? current.done : draft.done,
+    color: draft.color === initial.color ? current.color : draft.color,
+    remindAt: draft.remindAt === initial.remindAt ? current.remindAt : draft.remindAt,
+    note: draft.note === initial.note ? current.note : draft.note,
+  };
+}
+
+export function applyCalendarEventReceipt(
+  events: CalendarEvent[], currentRevision: number, receipt: { revision: number; event: CalendarEvent },
+): boolean {
+  if (receipt.revision < currentRevision) return false;
+  const index = events.findIndex((event) => event.id === receipt.event.id);
+  if (index < 0) events.push(receipt.event);
+  else events[index] = receipt.event;
+  return true;
+}
+
 export interface Semester {
   name: string;
   /** 第 1 周的周一，YYYY-MM-DD */
@@ -44,6 +73,7 @@ export interface CalendarData {
   semester: Semester;
   courses: Course[];
   events: CalendarEvent[];
+  cancellations?: { courseId: string; date: string }[];
 }
 
 /** 广东理工学院高要校区五个大节。换校区只改这张表。 */
@@ -114,8 +144,11 @@ export function isCourseInWeek(course: Course, week: number): boolean {
 export function coursesForDate(data: CalendarData, date: Date): Course[] {
   const day = ((date.getDay() + 6) % 7) + 1;
   const week = weekNumber(data.semester, date);
+  if (week < 1 || week > data.semester.totalWeeks) return [];
+  const ymd = toYmd(date);
+  const cancelled = new Set(data.cancellations?.filter((entry) => entry.date === ymd).map((entry) => entry.courseId));
   return data.courses
-    .filter((course) => course.day === day && isCourseInWeek(course, week))
+    .filter((course) => course.day === day && isCourseInWeek(course, week) && !cancelled.has(course.id))
     .sort((a, b) => a.startSection - b.startSection || a.endSection - b.endSection);
 }
 

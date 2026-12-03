@@ -97,6 +97,7 @@ pub struct UpcomingCourses<'a> {
 pub fn next_courses<'a, Tz: TimeZone>(
     file: &'a ScheduleFile,
     now: &DateTime<Tz>,
+    earliest_start: i64,
     mut on_unmapped_time: impl FnMut(CalendarDate, &'static str),
 ) -> Option<UpcomingCourses<'a>> {
     let semester = file.semester.as_ref()?;
@@ -106,7 +107,6 @@ pub fn next_courses<'a, Tz: TimeZone>(
     let today = CalendarDate::new(now.date_naive())?;
     let first_date = today.max(semester.start_date);
     week_number(semester, first_date)?;
-    let now_ms = now.timestamp_millis();
     let zone = now.timezone();
     let cancelled: HashSet<_> = file
         .cancellations
@@ -143,7 +143,9 @@ pub fn next_courses<'a, Tz: TimeZone>(
                 continue;
             };
             let start_at = start.timestamp_millis();
-            if start_at <= now_ms || next.as_ref().is_some_and(|next| start_at > next.start_at) {
+            if start_at < earliest_start
+                || next.as_ref().is_some_and(|next| start_at > next.start_at)
+            {
                 continue;
             }
             if let Some(next) = next.as_mut().filter(|next| next.start_at == start_at) {
@@ -217,7 +219,10 @@ mod tests {
             .with_ymd_and_hms(2026, 12, 6, 19, 5, 0)
             .single()
             .unwrap();
-        let next = next_courses(&file, &now, |_, _| panic!("固定时区的时间应可映射")).unwrap();
+        let next = next_courses(&file, &now, now.timestamp_millis() + 1, |_, _| {
+            panic!("固定时区的时间应可映射")
+        })
+        .unwrap();
         assert_eq!(
             next.start_at,
             zone.with_ymd_and_hms(2026, 12, 7, 8, 10, 0)
@@ -237,7 +242,7 @@ mod tests {
             date("2026-11-30")
         ));
         file.cancellations.clear();
-        let restored = next_courses(&file, &now, |_, _| {}).unwrap();
+        let restored = next_courses(&file, &now, now.timestamp_millis() + 1, |_, _| {}).unwrap();
         assert_eq!(restored.courses[0].id, "sunday");
         assert_eq!(restored.start_at - now.timestamp_millis(), 15 * 60 * 1000);
     }

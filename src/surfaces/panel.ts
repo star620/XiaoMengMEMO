@@ -117,6 +117,17 @@ type DueFilter = "all" | "today" | "overdue" | "tomorrow";
 type KindFilter = "all" | "memo" | "todo" | "vault";
 type ColorFilter = "all" | NoteColor;
 
+export async function deleteBatch(ids: string[]): Promise<{ removed: string[]; error?: unknown }> {
+  // delete_note 保持幂等，已不存在的 ID 也可能返回成功。用新增的回收项确认删除。
+  const before = new Map((await api.listTrash()).map((entry) => [entry.id, entry.deleted_at]));
+  const results = await Promise.allSettled(ids.map((id) => api.deleteNote(id)));
+  const after = new Map((await api.listTrash()).map((entry) => [entry.id, entry.deleted_at]));
+  const removed = ids.filter((id, index) =>
+    results[index].status === "fulfilled" && after.has(id) && after.get(id) !== before.get(id));
+  const failure = results.find((result) => result.status === "rejected");
+  return { removed, error: failure?.reason };
+}
+
 export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promise<void> {
   // 无边框窗口：先套上自绘窗口壳（品牌名 + 最小化/关闭 + 拖动区），内容放 body 里
   const body = mountChrome(root, { surface: "panel" });
@@ -1778,11 +1789,15 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     if (busy || ids.length === 0) return;
     busy = true;
     try {
-      await Promise.all(ids.map((id) => api.deleteNote(id)));
-      ids.forEach((id) => picked.delete(id));
+      const { removed, error } = await deleteBatch(ids);
+      if (!removed.length) {
+        showToast(error ? "删除失败：" + errorBrief(error) : "没有删除便签。", 2800);
+        return;
+      }
+      removed.forEach((id) => picked.delete(id));
       selected = -1;
-      await loadAll();
-      startBatchUndo(ids);
+      startBatchUndo(removed, ids.length - removed.length);
+      await loadAll().catch((error) => console.error("刷新删除结果失败", error));
     } catch (error) {
       console.error("批量删除失败", error);
       showToast("删除失败：" + errorBrief(error), 2800);
@@ -1792,7 +1807,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   }
 
   // 批量撤销：只活 5 秒，点 toast 恢复。单张删除仍走 undo.ts（便签窗口也能看到那条撤销）
-  function startBatchUndo(ids: string[]): void {
+  function startBatchUndo(ids: string[], failed: number): void {
     clearBatchUndo();
     calendarMoveUndo = null;
     batchUndo = {
@@ -1802,7 +1817,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
         toastEl.dataset.show = "0";
       }, UNDO_TTL),
     };
-    toastEl.textContent = "已删除 " + ids.length + " 张 · 撤销";
+    toastEl.textContent = "已删除 " + ids.length + " 张" + (failed ? " · " + failed + " 张未删除" : "") + " · 撤销";
     toastEl.dataset.show = "1";
     toastEl.style.pointerEvents = "auto";
     toastEl.style.cursor = "pointer";

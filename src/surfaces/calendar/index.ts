@@ -1,5 +1,5 @@
 import "../../styles/calendar.css";
-import { parseYmd, startOfWeek, toYmd } from "../../shared/calendar";
+import { applyCalendarEventReceipt, mergeCalendarEventDraft, parseYmd, startOfWeek, toYmd } from "../../shared/calendar";
 import type { CalendarData, CalendarEvent, Course } from "../../shared/calendar";
 import { buildDemoCalendar } from "../../shared/calendar-mock";
 import {
@@ -275,18 +275,22 @@ export async function mount(root: HTMLElement): Promise<void> {
     semesterEl.title = data.semester.name + " · 第 1–" + data.semester.totalWeeks + " 周";
   }
 
+  function applySnapshot(next: Awaited<ReturnType<typeof loadCalendar>>): void {
+    if (next.revision < revision || (!loadFailed && next.revision === revision && next.today === today)) return;
+    data = next.data;
+    revision = next.revision;
+    today = next.today;
+    demo = next.demo;
+    loadFailed = false;
+    loadErrorText = "";
+    ctx.data = data;
+    render();
+  }
+
   /** 首次读取失败后的重试：只有真的读到后端数据才回到日历，否则继续停在错误页。 */
   async function retryLoad(): Promise<void> {
     try {
-      const next = await loadCalendar();
-      data = next.data;
-      revision = next.revision;
-      today = next.today;
-      demo = next.demo;
-      loadFailed = false;
-      loadErrorText = "";
-      ctx.data = data;
-      render();
+      applySnapshot(await loadCalendar());
     } catch (error) {
       loadFailed = true;
       loadErrorText = messageOf(error);
@@ -303,16 +307,7 @@ export async function mount(root: HTMLElement): Promise<void> {
   async function refresh(showFailure = false): Promise<void> {
     if (demo) return;
     try {
-      const next = await loadCalendar();
-      if (next.revision < revision || (!loadFailed && next.revision === revision && next.today === today)) return;
-      data = next.data;
-      revision = next.revision;
-      today = next.today;
-      demo = next.demo;
-      loadFailed = false;
-      loadErrorText = "";
-      ctx.data = data;
-      render();
+      applySnapshot(await loadCalendar());
     } catch (error) {
       console.warn("刷新日历失败", error);
       if (showFailure) toast("刷新日历失败，先显示上一次的内容。");
@@ -406,13 +401,7 @@ export async function mount(root: HTMLElement): Promise<void> {
         },
         revision,
       );
-      if (result.revision >= revision) {
-        revision = result.revision;
-        const index = data.events.findIndex((event) => event.id === result.event.id);
-        if (index < 0) data.events.push(result.event);
-        else data.events[index] = result.event;
-        if (!moving || view === "month") render();
-      }
+      applySavedEvent(result, !moving || view === "month");
       return result.event;
     } catch (error) {
       throw await normalizeError(error);
@@ -550,7 +539,14 @@ export async function mount(root: HTMLElement): Promise<void> {
       event,
       date: editorDate,
       restoreFocus: anchor.resolve,
-      onSave: async (draft) => { savedId = (await saveEventDraft(draft)).id; },
+      onSave: async (draft, initial) => {
+        if (event) {
+          const current = data.events.find((item) => item.id === event.id);
+          if (!current) throw new Error("这条便签已经不在日历里了。");
+          draft = mergeCalendarEventDraft(current, initial, draft);
+        }
+        savedId = (await saveEventDraft(draft)).id;
+      },
       onSaved: () => showSaved(anchor, savedId, "event"),
       onDelete: event ? async () => { deleted = await removeEvent(event.id); } : undefined,
       onDeleted: () => { if (deleted) offerUndo(deleted); },
@@ -752,13 +748,10 @@ export async function mount(root: HTMLElement): Promise<void> {
     else openEvent(undefined, date);
   });
 
-  /** 把落库结果直接合进当前快照并重绘；只靠 refresh 会因为 revision 已相等而提前返回。 */
-  function upsertEvent(event: CalendarEvent): void {
-    const index = data.events.findIndex((item) => item.id === event.id);
-    if (index < 0) data.events.push(event);
-    else data.events[index] = event;
-    ctx.data = data;
-    render();
+  function applySavedEvent(result: Awaited<ReturnType<typeof saveCalendarEvent>>, renderNow = true): void {
+    if (!applyCalendarEventReceipt(data.events, revision, result)) return;
+    revision = result.revision;
+    if (renderNow) render();
   }
 
   /**
@@ -803,8 +796,7 @@ export async function mount(root: HTMLElement): Promise<void> {
           },
           revision,
         );
-        revision = result.revision;
-        upsertEvent(result.event);
+        applySavedEvent(result);
         toast("已移到 " + label);
         return;
       }
@@ -819,8 +811,7 @@ export async function mount(root: HTMLElement): Promise<void> {
         },
         revision,
       );
-      revision = result.revision;
-      upsertEvent(result.event);
+      applySavedEvent(result);
       if (item.kind === "sticky") {
         // 桌面便签拖进日历 = 收进日历：窗口隐藏，面板里的原卡片保留。
         await api.closeNoteWindow(item.id);

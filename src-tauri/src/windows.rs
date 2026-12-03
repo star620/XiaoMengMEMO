@@ -12,11 +12,11 @@ use tauri::{
 };
 
 use crate::log_line;
-use crate::model::{self, Note, WindowState};
+use crate::model::{self, Note, NoteKind, WindowState};
 use crate::schedule_model::{
     CalendarDate, CalendarError, CalendarOpen, CalendarTarget, ErrorCode, MAX_SAFE_INTEGER,
 };
-use crate::store::Store;
+use crate::store::{NoteSeed, Store};
 
 /// 便签窗口标签前缀：note-{id}
 pub const NOTE_PREFIX: &str = "note-";
@@ -808,6 +808,41 @@ pub fn open_note_window(
     note: &Note,
     focus: bool,
 ) -> Result<WebviewWindow, String> {
+    open_note_window_inner(app, note, focus, false)
+}
+
+pub fn create_note(
+    app: &AppHandle,
+    kind: NoteKind,
+    at: Option<(f64, f64)>,
+    seed: Option<NoteSeed>,
+    show: bool,
+) -> Result<(Note, Option<WebviewWindow>), String> {
+    let store = app.state::<Store>();
+    let mut window = None;
+    match store.create_note_with(kind, at, seed, show, |note| {
+        window = Some(open_note_window_inner(app, note, true, true)?);
+        Ok(())
+    }) {
+        Ok(note) => {
+            store.emit_notes_changed(app);
+            Ok((note, window))
+        }
+        Err(error) => {
+            if let Some(window) = window {
+                destroy_window(&window);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn open_note_window_inner(
+    app: &AppHandle,
+    note: &Note,
+    focus: bool,
+    creating: bool,
+) -> Result<WebviewWindow, String> {
     let started = Instant::now();
     let label = note_label(&note.id);
     crate::boot_log(&format!(
@@ -843,7 +878,8 @@ pub fn open_note_window(
     crate::boot_log(&format!(
         "open_note_window {label}: build begin x={x} y={y} width={width} height={height}"
     ));
-    let url = format!("index.html?surface=sticky&id={}", encode(&note.id));
+    let pending = if creating { "&pending=1" } else { "" };
+    let url = format!("index.html?surface=sticky&id={}{pending}", encode(&note.id));
     let builder = WebviewWindowBuilder::new(app, label.as_str(), WebviewUrl::App(url.into()))
         .title(note.window_title())
         .inner_size(width, height)
@@ -878,9 +914,10 @@ pub fn open_note_window(
         "open_note_window {label}: build done elapsed_ms={}",
         started.elapsed().as_millis()
     ));
-    window
-        .show()
-        .map_err(|err| format!("显示便签窗口失败：{err}"))?;
+    if let Err(err) = window.show() {
+        destroy_window(&window);
+        return Err(format!("显示便签窗口失败：{err}"));
+    }
     if focus {
         raise_to_front(&window, note.pinned);
     }
@@ -1409,10 +1446,12 @@ pub fn open_settings(app: &AppHandle) -> Result<WebviewWindow, String> {
 /// 无边框透明、置顶、跳过任务栏；已有窗口就复用（保存后只是隐藏，不销毁）。
 pub fn open_quick(app: &AppHandle) -> Result<WebviewWindow, String> {
     if let Some(window) = app.get_webview_window(QUICK_LABEL) {
+        let was_hidden = matches!(window.is_visible(), Ok(false));
         restore_and_focus(&window);
         raise_to_front(&window, true);
-        // 通知前端「又被叫出来了」，好把输入框清空/重新聚焦（前端可监听，不监听也无害）
-        let _ = window.eval("window.dispatchEvent(new Event('xm-quick-open'))");
+        if was_hidden {
+            let _ = window.eval("window.dispatchEvent(new Event('xm-quick-open'))");
+        }
         force_repaint(&window);
         return Ok(window);
     }

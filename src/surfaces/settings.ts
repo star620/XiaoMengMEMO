@@ -12,7 +12,10 @@ import { subscribe } from "../shared/events";
 import { NOTE_COLORS } from "../shared/colors";
 import { hideCurrent } from "../shared/window";
 import { applyTheme } from "../shared/theme";
-import { importScheduleFile, loadCalendar, saveSemester } from "../shared/calendar-api";
+import {
+  calendarErrorMessage, importScheduleFile, isCalendarRevisionConflict, loadCalendar, saveSemester,
+  setCourseReminderEnabled,
+} from "../shared/calendar-api";
 import { startOfWeek, toYmd } from "../shared/calendar";
 import type { Semester } from "../shared/calendar";
 import { checkForUpdate } from "../shared/update";
@@ -22,6 +25,28 @@ import type { Settings } from "../shared/types";
 /** 版本号由 vite.config.ts 从 package.json 注入，避免两处手改不同步 */
 const APP_VERSION = __APP_VERSION__;
 
+export function createSemesterSync(readForm: () => string, fillForm: (semester: Semester | null) => void) {
+  let revision = 0;
+  let syncedForm = readForm();
+  return {
+    get revision() { return revision; },
+    acceptWrite(written: number, submittedForm?: string) {
+      if (written < revision) return;
+      revision = written;
+      if (submittedForm !== undefined && readForm() === submittedForm) syncedForm = submittedForm;
+    },
+    async refresh(preserveForm = false) {
+      const loaded = await loadCalendar();
+      if (loaded.revision < revision) return null;
+      revision = loaded.revision;
+      if (!preserveForm && readForm() === syncedForm) {
+        fillForm(loaded.semester);
+        syncedForm = readForm();
+      }
+      return loaded;
+    },
+  };
+}
 
 export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promise<void> {
   // 无边框窗口：窗口壳负责标题、拖动和最小化/关闭；这里只排设置内容
@@ -113,6 +138,8 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     '<button class="xm-btn" type="button" data-act="import-schedule">' + icons.download + " 导入课表…</button></div>" +
     '<div class="xm-row"><div class="xm-row__label">当前学期</div>' +
     '<span class="xm-settings__hint" data-cal-status>正在读取…</span></div>' +
+    '<div class="xm-row"><div class="xm-row__label">课程提醒<small>开课前 15 分钟提醒，默认关闭。</small></div>' +
+    '<button class="xm-switch" type="button" role="switch" aria-checked="0" aria-label="课程提醒" data-act="course-reminder" disabled></button></div>' +
     '<div class="xm-row"><div class="xm-row__label"></div>' +
     '<button class="xm-btn xm-btn--primary" type="button" data-act="save-semester">保存学期</button></div>' +
     "</section>" +
@@ -165,6 +192,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   const calStartEl = query<HTMLInputElement>(body, '[data-cal="start"]');
   const calWeeksEl = query<HTMLInputElement>(body, '[data-cal="weeks"]');
   const calStatusEl = query<HTMLElement>(body, "[data-cal-status]");
+  const courseReminderSwitch = query<HTMLButtonElement>(body, '[data-act="course-reminder"]');
   const updateStatusEl = query<HTMLElement>(body, "[data-update-status]");
   const updateBtn = query<HTMLButtonElement>(body, '[data-act="update"]');
   const restoreButtons = body.querySelectorAll<HTMLButtonElement>(".xm-settings__restore-actions button");
@@ -188,10 +216,16 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   /** 新手引导是否展开 */
   let guideOpen = false;
   let toastTimer = 0;
-  /** 日历快照的 revision；保存学期 / 导入课表都靠它做乐观并发 */
-  let calendarRevision = 0;
+  const semesterFormValue = () => JSON.stringify([calNameEl.value, calStartEl.value, calWeeksEl.value]);
+  const semesterSync = createSemesterSync(semesterFormValue, (semester) => {
+    calNameEl.value = semester?.name ?? "";
+    calStartEl.value = semester?.startDate ?? toYmd(startOfWeek(new Date()));
+    calWeeksEl.value = String(semester?.totalWeeks ?? 20);
+  });
   /** 浏览器预览里没有真实后端，课程表只读不写 */
   let calendarDemo = true;
+  let courseReminderEnabled = false;
+  let courseReminderPending = false;
   /** 正在录制哪一颗键帽（null = 没在录制）；此时键帽显示"按下新的组合…" */
   let captureTarget: HTMLButtonElement | null = null;
   /** 当前录制的设置字段 */
@@ -392,16 +426,16 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     return { name, startDate, totalWeeks };
   }
 
-  async function loadSemester(): Promise<void> {
+  async function loadSemester(preserveForm = false): Promise<boolean> {
     try {
-      const loaded = await loadCalendar();
-      calendarRevision = loaded.revision;
+      const loaded = await semesterSync.refresh(preserveForm);
+      if (!loaded) return true;
       calendarDemo = loaded.demo;
+      courseReminderEnabled = loaded.courseReminderEnabled;
+      courseReminderSwitch.setAttribute("aria-checked", courseReminderEnabled ? "1" : "0");
+      courseReminderSwitch.disabled = calendarDemo || courseReminderPending;
       const semester = loaded.semester;
       if (semester) {
-        calNameEl.value = semester.name;
-        calStartEl.value = semester.startDate;
-        calWeeksEl.value = String(semester.totalWeeks);
         setCalStatus(
           semester.name +
             " · 第 1–" +
@@ -411,12 +445,38 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
             " 门课",
         );
       } else {
-        calStartEl.value = toYmd(startOfWeek(new Date()));
         setCalStatus(calendarDemo ? "浏览器预览：课程表只读" : "还没有设置学期，先填好再保存。");
       }
+      return true;
     } catch (error) {
       console.error("读取课程表失败", error);
       setCalStatus("读取失败，稍后再试。");
+      return false;
+    }
+  }
+
+  async function calendarWriteFailed(error: unknown, label: string): Promise<void> {
+    const refreshed = await loadSemester(true);
+    toast(isCalendarRevisionConflict(error) && refreshed
+      ? "日历在别处更新过，已同步，请再试一次"
+      : label + "：" + calendarErrorMessage(error));
+  }
+
+  async function toggleCourseReminder(): Promise<void> {
+    if (calendarDemo || courseReminderPending) return;
+    courseReminderPending = true;
+    courseReminderSwitch.disabled = true;
+    const enabled = !courseReminderEnabled;
+    try {
+      semesterSync.acceptWrite(await setCourseReminderEnabled(enabled, semesterSync.revision));
+      courseReminderEnabled = enabled;
+      courseReminderSwitch.setAttribute("aria-checked", enabled ? "1" : "0");
+      await loadSemester(true);
+    } catch (error) {
+      await calendarWriteFailed(error, "课程提醒设置失败");
+    } finally {
+      courseReminderPending = false;
+      courseReminderSwitch.disabled = calendarDemo;
     }
   }
 
@@ -430,39 +490,36 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     const btn = query<HTMLButtonElement>(body, '[data-act="save-semester"]');
     if (btn.disabled) return;
     btn.disabled = true;
+    const submittedForm = semesterFormValue();
     try {
-      calendarRevision = await saveSemester(semester, calendarRevision);
+      semesterSync.acceptWrite(await saveSemester(semester, semesterSync.revision), submittedForm);
       toast("学期已保存");
       await loadSemester();
     } catch (error) {
       console.error("保存学期失败", error);
-      const raw = error instanceof Error ? error.message : String(error ?? "");
-      if (/revision|expected|冲突|版本/i.test(raw)) {
-        await loadSemester();
-        toast("日历在别处更新过，已重新载入，再保存一次");
-      } else {
-        toast("保存失败：" + errorBrief(error));
-      }
+      await calendarWriteFailed(error, "保存失败");
     } finally {
       btn.disabled = false;
     }
   }
 
   async function importSchedule(): Promise<void> {
-    const semester = readSemesterForm();
-    if (!semester) return;
-    if (calendarDemo) {
-      toast("浏览器预览里不能导入，桌面版才可以");
-      return;
-    }
     const btn = query<HTMLButtonElement>(body, '[data-act="import-schedule"]');
     if (btn.disabled) return;
     btn.disabled = true;
     btn.textContent = "正在导入…";
     try {
-      const result = await importScheduleFile(calendarRevision, semester);
+      if (!await loadSemester()) return;
+      if (calendarDemo) {
+        toast("浏览器预览里不能导入，桌面版才可以");
+        return;
+      }
+      const semester = readSemesterForm();
+      if (!semester) return;
+      const submittedForm = semesterFormValue();
+      const result = await importScheduleFile(semesterSync.revision, semester);
       if (!result) return; // 用户取消选文件
-      calendarRevision = result.revision;
+      semesterSync.acceptWrite(result.revision, submittedForm);
       toast(
         "导入 " +
           result.added +
@@ -479,7 +536,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
       }
     } catch (error) {
       console.error("导入课表失败", error);
-      toast("导入失败：" + errorBrief(error));
+      await calendarWriteFailed(error, "导入失败");
     } finally {
       btn.disabled = false;
       btn.innerHTML = icons.download + " 导入课表…";
@@ -763,6 +820,10 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
       void saveSemesterForm();
       return;
     }
+    if (act === "course-reminder") {
+      void toggleCourseReminder();
+      return;
+    }
     if (act === "import-schedule") {
       void importSchedule();
       return;
@@ -816,6 +877,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
 
   // 别处改了设置（比如面板），这里跟着刷新
   void subscribe("settings-changed", () => void load());
+  window.addEventListener("focus", () => void loadSemester());
 
   // ---------- 启动 ----------
   await load();
