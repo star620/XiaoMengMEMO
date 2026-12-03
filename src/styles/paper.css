@@ -752,6 +752,65 @@
   font-size: calc(13px * var(--xm-font-scale));
   color: var(--xm-ink-meta);
 }
+/* 页脚的小握把：把便签拖到日历或面板。平时很淡，避免抢纸面的安静感 */
+.xm-note__grip {
+  flex: 0 0 auto;
+  margin-left: auto;
+  margin-right: 2px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--xm-ink-meta);
+  font-family: var(--xm-font-ui);
+  font-size: 14px;
+  line-height: 18px;
+  text-align: center;
+  opacity: 0.35;
+  cursor: grab;
+  transition:
+    opacity 140ms ease,
+    background-color 140ms ease;
+}
+.xm-note__grip:hover,
+.xm-note__grip:focus-visible {
+  opacity: 1;
+  background: rgba(120, 88, 20, 0.1);
+}
+.xm-note__grip:active {
+  cursor: grabbing;
+}
+.xm-note[data-locked="1"] .xm-note__grip {
+  display: none;
+}
+/* 拖出去时的迷你拖影：只显示标题，不挡落点 */
+.xm-drag-ghost {
+  position: fixed;
+  left: -1000px;
+  top: 0;
+  z-index: 9999;
+  max-width: 220px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--xm-paper-2, #fff6c9);
+  box-shadow: 0 8px 20px rgba(60, 42, 8, 0.28);
+  color: var(--xm-ink);
+  font-family: var(--xm-font-hand);
+  font-size: 14px;
+  line-height: 1.4;
+  pointer-events: none;
+  transform: rotate(-2deg);
+}
+.xm-drag-ghost b {
+  font-weight: 600;
+}
+:root[data-theme="night"] .xm-drag-ghost {
+  background: #3a3327;
+  color: #f1e6cc;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.5);
+}
 
 /* 轻提示（已保存 / 已置顶…）：从下方滑入再淡出 */
 .xm-toast {

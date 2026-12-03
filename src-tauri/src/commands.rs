@@ -260,6 +260,29 @@ pub fn close_note_window(app: AppHandle, id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn finish_note_drag(
+    app: AppHandle,
+    item: crate::drag::DragItem,
+) -> Result<crate::drag::DragResult, String> {
+    crate::drag::finish_note_drag(&app, item)
+}
+
+/// 把一张便签窗口放到屏幕上的指定位置（面板拖到桌面时用）。
+#[tauri::command]
+pub async fn place_note_window(app: AppHandle, id: String, x: f64, y: f64) -> Result<(), String> {
+    let store = app.state::<Store>();
+    if store.reopen_note_with(&id, |note| {
+        let window = windows::open_note_window(&app, note, true)?;
+        window
+            .set_position(tauri::LogicalPosition::new(x, y))
+            .map_err(|error| format!("移动便签窗口失败：{error}"))
+    })? {
+        store.emit_notes_changed(&app);
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub fn save_window_state(app: AppHandle, id: String, state: WindowState) -> Result<(), String> {
     app.state::<Store>().save_window_state(&app, &id, state)
 }

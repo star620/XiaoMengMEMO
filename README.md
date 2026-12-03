@@ -57,6 +57,7 @@
 
 **管**
 - 面板多选：一键勾选多张（`Ctrl` 连选、`Shift` 连段、`Ctrl+A` 全选），批量置顶 / 改纸色 / 删除；右键单张卡片可置顶、改色、复制正文、设提醒、安排到日历、导出、删除
+- 拖拽流转：面板卡片拖到日历某天，复制成那天的日程；拖到桌面，在落点打开这张便签。日历便签拖到桌面或面板，复制成桌面便签 / 面板便签；桌面便签底部的握把也能拖到日历或面板。拖动时原便签都保留，不会凭空消失
 - 修改记录：每张便签留最近 60 版，可看差异、可恢复
 - 回收站 30 天，删除后 5 秒内可撤销
 - 轻量 Markdown（可关）、导出 Markdown + JSON、从备份导入
@@ -139,8 +140,8 @@ tools/          图标生成、字体子集化、构建与调试脚本
 版本号改在 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 三处（设置页显示的版本由 `package.json` 在构建时自动注入，不用再手改前端），提交后打标签：
 
 ```powershell
-git tag v0.2.13
-git push origin v0.2.13
+git tag v0.2.14
+git push origin v0.2.14
 ```
 
 `.github/workflows/release.yml` 会在 Windows 上编译、打出便携 exe 与安装包、生成 `SHA256SUMS.txt`，并自动发一个 Release。想先验证构建而不发版，去 Actions 里手动运行一次 Release 工作流即可（产物在 Artifacts 里）。

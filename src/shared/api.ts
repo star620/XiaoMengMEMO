@@ -106,6 +106,9 @@ export const api = {
     call<Note>("create_note", { kind, at: at ?? null }),
   openNoteWindow: (id: string) => call<void>("open_note_window", { id }),
   closeNoteWindow: (id: string) => call<void>("close_note_window", { id }),
+  /** 把便签窗口放到屏幕上的指定位置（面板拖到桌面时用） */
+  placeNoteWindow: (id: string, x: number, y: number) =>
+    call<void>("place_note_window", { id, x, y }),
   saveWindowState: (id: string, state: { x: number; y: number; width: number; height: number }) =>
     call<void>("save_window_state", { id, state }),
   setPinned: (id: string, pinned: boolean) => call<void>("set_pinned", { id, pinned }),

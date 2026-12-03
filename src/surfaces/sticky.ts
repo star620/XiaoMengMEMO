@@ -14,6 +14,8 @@ import { icons } from "../shared/icons";
 import { isTauri } from "../shared/env";
 import { onAppEvent } from "../shared/events";
 import { startDragging, watchWindowState, closeCurrent } from "../shared/window";
+import { currentWindowLabel, finishNoteDrag, miniDragImage, setDragData } from "../shared/drag";
+import type { DragItem } from "../shared/drag";
 import { playCheckSound } from "../shared/sound";
 import { clockTime, dueShortLabel, fromDateTimeLocalValue, reminderLabel, toDateTimeLocalValue } from "../shared/format";
 import { mdIsEmpty, mdToHtml, mdToPlain } from "../shared/markdown";
@@ -206,7 +208,11 @@ let currentSave: Promise<void> | null = null;
     '<button class="xm-btn xm-btn--icon" type="button" data-act="menu" title="更多" aria-label="更多">' + icons.more + "</button>" +
     "</div></div>" +
     '<div class="xm-note__body">' + bodyHtml + "</div>" +
-    '<div class="xm-note__foot"><span class="xm-note__meta"></span></div>' +
+    '<div class="xm-note__foot"><span class="xm-note__meta"></span>' +
+    (draft.kind === "vault"
+      ? ""
+      : '<button class="xm-note__grip" type="button" draggable="true" title="拖到日历或面板" aria-label="拖动便签到日历或面板">⠿</button>') +
+    "</div>" +
     '<div class="xm-size-veil" aria-hidden="true"></div>' +
     popHint + menuPopHtml + duePopHtml +
     "</div>" +
@@ -298,6 +304,9 @@ let currentSave: Promise<void> | null = null;
   /** 随身笔记的滚动层；其他类型为 null */
   const vaultEl = draft.kind === "vault" ? query<HTMLElement>(root, ".xm-vault") : null;
   const metaEl = query<HTMLElement>(root, ".xm-note__meta");
+  const gripEl = root.querySelector<HTMLButtonElement>(".xm-note__grip");
+  /** 这次拖出去的内容；松手后请 Rust 判断落在哪个窗口 */
+  let dragOutItem: DragItem | null = null;
   const toastEl = query<HTMLElement>(root, ".xm-toast");
   const remindPop = query<HTMLElement>(root, '[data-pop="remind"]');
   const menuPop = query<HTMLElement>(root, '[data-pop="menu"]');
@@ -2286,6 +2295,45 @@ let currentSave: Promise<void> | null = null;
     if (event.button !== 0) return;
     event.preventDefault(); // 避免拖动时选中文字
     void startDragging();
+  });
+
+  // 小握把：把这张便签拖到日历某天或面板里（拖影用一张小纸条，别拿整窗挡落点）。
+  gripEl?.addEventListener("dragstart", (event) => {
+    if (draft.locked) {
+      event.preventDefault();
+      return;
+    }
+    collect();
+    const item: DragItem = {
+      kind: "sticky",
+      id: draft.id,
+      title: draft.title,
+      text: draft.content,
+      color: draft.color,
+      date: null,
+      done: false,
+      source: "",
+    };
+    dragOutItem = item;
+    void currentWindowLabel().then((label) => {
+      if (dragOutItem && dragOutItem.id === draft.id) dragOutItem.source = label;
+    });
+    setDragData(event, item, miniDragImage(item));
+  });
+
+  gripEl?.addEventListener("dragend", () => {
+    const item = dragOutItem;
+    dragOutItem = null;
+    if (!item) return;
+    void (async () => {
+      if (!item.source) item.source = await currentWindowLabel();
+      try {
+        // 落在面板/日历由对方处理；落在桌面不移动窗口，避免手滑就把便签挪走。
+        await finishNoteDrag(item);
+      } catch (error) {
+        console.warn("拖动便签失败", error);
+      }
+    })();
   });
 
   void watchWindowState((state) => {

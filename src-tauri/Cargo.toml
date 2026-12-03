@@ -1,6 +1,6 @@
 [package]
 name = "xiaomeng-memo"
-version = "0.2.13"
+version = "0.2.14"
 description = "小梦备忘录（待办清单）"
 authors = ["xiaomeng"]
 edition = "2021"
@@ -26,6 +26,10 @@ csv = "1.4"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tauri-plugin-notification = "2"
 tauri-plugin-dialog = "2"
+
+[target.'cfg(windows)'.dependencies]
+# 跨窗口拖拽落点：dragend 时用 WindowFromPoint 判断光标下面是哪个自家窗口
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 codegen-units = 1

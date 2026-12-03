@@ -28,6 +28,13 @@ import type { NoteColor } from "../shared/colors";
 import { hideCurrent } from "../shared/window";
 import { copyText } from "../shared/clipboard";
 import {
+  currentWindowLabel,
+  dragWasHandled,
+  finishNoteDrag,
+  setDragData,
+} from "../shared/drag";
+import type { DragItem, DragResult, NoteDropPayload } from "../shared/drag";
+import {
   clockTime,
   fromDateTimeLocalValue,
   relativeTime,
@@ -321,6 +328,10 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
 
   /** 全部便签（已排序）：置顶优先，其余按更新时间倒序 */
   let notes: Note[] = [];
+  /** 正在拖出去的便签；dragstart 记下，dragend 才解析落点 */
+  let dragItem: DragItem | null = null;
+  /** 刚拖完的那一下 click 要吞掉，否则会顺手把便签打开 */
+  let dragEndedAt = 0;
   /** 过滤后的结果 */
   let views: CardView[] = [];
   /** 键盘选中的下标，-1 表示没有选中 */
@@ -1489,6 +1500,8 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     card.setAttribute("role", "option");
     card.setAttribute("aria-selected", "false");
     card.dataset.pick = "0";
+    // 多选时整卡点击是勾选，不参与拖拽；随身笔记的口令不往外拖
+    card.draggable = !multi && mode === "list" && view.note.kind !== "vault";
 
     // 多选圆点：只有多选模式才显示（data-multi 在列表容器上），勾选态由 data-pick 驱动
     const pick = document.createElement("span");
@@ -2366,7 +2379,71 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   }
 
   // ---------- 事件 ----------
+  // 把面板便签拖到桌面或其他窗口。拖拽本身交给浏览器，
+  // 松手时再请 Rust 看光标下面是哪个窗口（见 src/shared/drag.ts）。
+  listEl.addEventListener("dragstart", (event) => {
+    if (mode !== "list" || multi) {
+      event.preventDefault();
+      return;
+    }
+    const target = event.target as HTMLElement;
+    const card = target.closest<HTMLElement>(".xm-card");
+    const id = card?.dataset.id;
+    if (!id) return;
+    const note = notes.find((item) => item.id === id);
+    if (!note || note.kind === "vault") return;
+    const view = toView(note);
+    dragEndedAt = Date.now();
+    dragItem = {
+      kind: "note",
+      id: note.id,
+      title: view.title,
+      text:
+        note.kind === "todo"
+          ? note.todos
+              .map((todo) => (todo.done ? "[x] " : "[ ] ") + todo.text)
+              .join("\n")
+          : note.content,
+      color: note.color,
+      date: null,
+      done: false,
+      source: "",
+    };
+    void currentWindowLabel().then((label) => {
+      if (dragItem && dragItem.id === note.id) dragItem.source = label;
+    });
+    setDragData(event, dragItem);
+  });
+
+  listEl.addEventListener("dragend", (event) => {
+    const item = dragItem;
+    dragItem = null;
+    if (!item) return;
+    dragEndedAt = Date.now();
+    // 面板内部没有接收拖放的区域；被别处接手时也不用管。
+    if (dragWasHandled(event)) return;
+    void (async () => {
+      if (!item.source) item.source = await currentWindowLabel();
+      try {
+        const result: DragResult = await finishNoteDrag(item);
+        if (result.target) return;
+        // 落在桌面：把这张便签的窗口开在鼠标松手的位置
+        await api.placeNoteWindow(
+          item.id,
+          Math.max(0, result.screenX - 160),
+          Math.max(0, result.screenY - 28),
+        );
+        showToast("已放到桌面");
+      } catch (error) {
+        console.error("拖到桌面失败", error);
+        showToast("拖到桌面失败：" + errorBrief(error), 3200);
+      }
+    })();
+  });
+
   listEl.addEventListener("click", (event) => {
+    // 拖拽松手后浏览器还会补一个 click，别把便签顺手打开
+    if (Date.now() - dragEndedAt < 300) return;
     const target = event.target as HTMLElement;
     if (mode === "history") {
       const restore = target.closest<HTMLElement>('[data-act="restore-version"]');
@@ -2897,6 +2974,54 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     })();
   }, 120);
   void subscribe("notes-changed", () => reloadSoon());
+
+  // 别的窗口把便签拖到面板上：复制一张卡片进来（原件保留）。
+  void subscribe<NoteDropPayload>("xm-note-drop", (payload) => {
+    const item = payload.item;
+    if (item.kind === "note") return;
+    if (item.kind === "sticky") {
+      // 桌面便签拖进面板 = 收进列表，原窗口隐藏但内容保留
+      void (async () => {
+        try {
+          await api.closeNoteWindow(item.id);
+          showToast("已收进面板");
+        } catch (error) {
+          console.error("收起桌面便签失败", error);
+          showToast("收进面板失败：" + errorBrief(error), 3200);
+        }
+      })();
+      return;
+    }
+    // 日历便签拖进面板 = 复制成普通便签，日历里的那条保留
+    void (async () => {
+      let createdId = "";
+      try {
+        const note = await api.createNote("memo");
+        createdId = note.id;
+        await api.saveNote({
+          ...note,
+          title: item.title,
+          content: item.text,
+          color: normalizeNoteColor(item.color),
+          reminder_at: null,
+          updated_at: Date.now(),
+        });
+        // create_note 会顺手开一个窗口；放进面板后把窗口收起来，卡片留在列表里
+        await api.closeNoteWindow(note.id);
+        showToast("已放进面板 · 日历里的保留");
+      } catch (error) {
+        console.error("把日历便签放进面板失败", error);
+        if (createdId) {
+          try {
+            await api.deleteNote(createdId);
+          } catch (cleanupError) {
+            console.error("清理复制失败的便签", cleanupError);
+          }
+        }
+        showToast("放进面板失败：" + errorBrief(error), 3200);
+      }
+    })();
+  });
 
   // 面板正开着时，删除动作会通过 BroadcastChannel 加速送达；localStorage 是兜底
   const unsubscribeUndo = subscribeUndo((pending) => {

@@ -26,6 +26,8 @@ import {
 } from "../../shared/calendar";
 import { normalizeNoteColor } from "../../shared/colors";
 import { escapeHtml, placePop } from "../../shared/dom";
+import { currentWindowLabel, finishNoteDrag, setDragData } from "../../shared/drag";
+import type { DragItem } from "../../shared/drag";
 import type { CalendarViewContext } from "./types";
 import "../../styles/calendar-wall.css";
 
@@ -164,6 +166,10 @@ export function mountCalendarWall(root: HTMLElement, ctx: CalendarViewContext): 
   let trayExpanded = false;
   /** 正在拖的便签 id；空串 = 没有拖拽。 */
   let dragId = "";
+  /** 拖拽的完整内容，松手后交给落点解析 */
+  let dragItem: DragItem | null = null;
+  /** 这次 dragend 是便签墙自己接手的 drop，不用再问光标位置 */
+  let internalDrop = false;
   /** 当前高亮的落点列。 */
   let dropCol: HTMLElement | null = null;
   /** 刚结束拖拽的时刻，用来吞掉拖放后紧跟的 click（否则松手会顺手打开便签）。 */
@@ -541,7 +547,24 @@ export function mountCalendarWall(root: HTMLElement, ctx: CalendarViewContext): 
     }
     source.classList.add("is-dragging");
     wall.classList.add("is-dragging");
-    if (event.dataTransfer) {
+    const note = ctx.data.events.find((item) => item.id === dragId);
+    if (note) {
+      dragItem = {
+        kind: "event",
+        id: note.id,
+        title: note.title,
+        text: note.note,
+        color: note.color,
+        date: eventDate(note),
+        done: note.done,
+        source: "",
+      };
+      const item = dragItem;
+      void currentWindowLabel().then((label) => {
+        if (item) item.source = label;
+      });
+      setDragData(event, dragItem);
+    } else if (event.dataTransfer) {
       event.dataTransfer.effectAllowed = "move";
       event.dataTransfer.setData("text/plain", dragId);
     }
@@ -581,6 +604,8 @@ export function mountCalendarWall(root: HTMLElement, ctx: CalendarViewContext): 
     const id = dragId;
     const date = column?.dataset.date ?? "";
     event.preventDefault();
+    // 便签墙自己吃掉了这次 drop：dragend 里不再去问光标落在哪个窗口。
+    internalDrop = true;
     cleanupDrag();
     const note = ctx.data.events.find((item) => item.id === id);
     if (!column || !note || !date || eventDate(note) === date) return;
@@ -598,7 +623,26 @@ export function mountCalendarWall(root: HTMLElement, ctx: CalendarViewContext): 
   });
 
   wall.addEventListener("dragend", () => {
+    const item = dragItem;
+    const handled = internalDrop;
+    dragItem = null;
+    internalDrop = false;
     if (dragId) cleanupDrag();
+    if (!item || handled) return;
+    // 松手在别的地方：落在桌面就复制成桌面便签，落在面板就交给面板。
+    void (async () => {
+      if (!item.source) item.source = await currentWindowLabel();
+      try {
+        const result = await finishNoteDrag(item);
+        if (result.target) return;
+        await ctx.onCopyEventToDesktop(item.id, {
+          x: Math.max(0, result.screenX - 160),
+          y: Math.max(0, result.screenY - 28),
+        });
+      } catch (error) {
+        console.warn("把日历便签拖到桌面失败", error);
+      }
+    })();
   });
 
   wall.addEventListener("xm-wall-drop-settled", () => render());

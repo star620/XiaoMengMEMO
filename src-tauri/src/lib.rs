@@ -5,6 +5,7 @@
 mod calendar;
 mod calendar_reminder;
 pub mod commands;
+mod drag;
 pub mod hotkey;
 pub mod images;
 pub mod model;
@@ -441,6 +442,8 @@ pub fn run() {
             commands::create_note,
             commands::open_note_window,
             commands::close_note_window,
+            commands::finish_note_drag,
+            commands::place_note_window,
             commands::save_window_state,
             commands::set_pinned,
             commands::set_note_collapsed,

@@ -16,6 +16,7 @@ import { api } from "../../shared/api";
 import { normalizeNoteColor } from "../../shared/colors";
 import { isTauri } from "../../shared/env";
 import { subscribe } from "../../shared/events";
+import type { NoteDropPayload } from "../../shared/drag";
 import type { Note } from "../../shared/types";
 import { closeCurrent, minimizeCurrent, startDragging } from "../../shared/window";
 import type { CalendarViewContext } from "./types";
@@ -328,15 +329,18 @@ export async function mount(root: HTMLElement): Promise<void> {
     return new Error(messageOf(error));
   }
 
-  function requestDesktopCopy(id: string): Promise<boolean> {
+  function requestDesktopCopy(id: string, at?: { x: number; y: number }): Promise<boolean> {
     const pending = desktopCopyRequests.get(id);
     if (pending) return pending;
-    const request = copyEventToDesktop(id).finally(() => desktopCopyRequests.delete(id));
+    const request = copyEventToDesktop(id, at).finally(() => desktopCopyRequests.delete(id));
     desktopCopyRequests.set(id, request);
     return request;
   }
 
-  async function copyEventToDesktop(id: string): Promise<boolean> {
+  async function copyEventToDesktop(
+    id: string,
+    at?: { x: number; y: number },
+  ): Promise<boolean> {
     const event = data.events.find((item) => item.id === id);
     if (!event) {
       toast("这条便签已经不在日历里了。");
@@ -361,8 +365,10 @@ export async function mount(root: HTMLElement): Promise<void> {
         copy.saved = true;
       }
       await api.openNoteWindow(copy.note.id);
+      // 拖到桌面时把复制出来的便签直接放到松手的位置
+      if (at) await api.placeNoteWindow(copy.note.id, at.x, at.y);
       desktopCopies.delete(id);
-      toast("已贴到桌面 · 日历里的保留");
+      toast(at ? "已放到桌面 · 日历里的保留" : "已贴到桌面 · 日历里的保留");
       return true;
     } catch (error) {
       if (copy?.saved) {
@@ -761,8 +767,75 @@ export async function mount(root: HTMLElement): Promise<void> {
     else openEvent(undefined, date);
   });
 
+  /**
+   * 别的窗口把便签拖到日历上：按落点找日期，再落库。
+   * 日历便签只改日期；面板便签/桌面便签则复制成一条新的日历便签，原件保留。
+   */
+  async function handleNoteDrop(payload: NoteDropPayload): Promise<void> {
+    if (demo || loadFailed) return;
+    const item = payload.item;
+    const element = document.elementFromPoint(payload.clientX, payload.clientY);
+    const day = element instanceof Element
+      ? element.closest<HTMLElement>(".xm-wall__col[data-date], .xm-month__day[data-date]")
+      : null;
+    const date = day?.dataset.date || selectedDate;
+    if (!date) {
+      toast("没找到要放的日期。");
+      return;
+    }
+    const parsed = parseYmd(date);
+    const label = parsed.getMonth() + 1 + "月" + parsed.getDate() + "日";
+    try {
+      if (item.kind === "event") {
+        const event = data.events.find((entry) => entry.id === item.id);
+        if (!event || event.date === date) return;
+        // 提醒跟着日期平移：保留原来的时刻，只换成新的日期
+        let remindAt: number | null = null;
+        if (event.remindAt) {
+          const old = new Date(event.remindAt);
+          const moved = new Date(parsed);
+          moved.setHours(old.getHours(), old.getMinutes(), 0, 0);
+          remindAt = moved.getTime();
+        }
+        const result = await saveCalendarEvent(
+          {
+            id: event.id,
+            title: event.title,
+            date,
+            done: event.done,
+            color: event.color,
+            remindAt,
+            note: event.note,
+          },
+          revision,
+        );
+        revision = result.revision;
+        await refresh();
+        toast("已移到 " + label);
+        return;
+      }
+      const result = await saveCalendarEvent(
+        {
+          title: item.title || "未命名便签",
+          date,
+          done: false,
+          color: normalizeNoteColor(item.color),
+          remindAt: null,
+          note: item.text,
+        },
+        revision,
+      );
+      revision = result.revision;
+      await refresh();
+      toast("已放到 " + label + " · 原便签保留");
+    } catch (error) {
+      toast((await normalizeError(error)).message);
+    }
+  }
+
   // 后端提交后会广播 calendar-changed；窗口重新聚焦时补读，覆盖跨午夜换天。
   void subscribe("calendar-changed", () => void refresh());
+  void subscribe<NoteDropPayload>("xm-note-drop", (payload) => void handleNoteDrop(payload));
   void subscribe<CalendarOpenPayload>("calendar-open", (payload) => handleOpen(payload));
   window.addEventListener("focus", () => {
     void refresh();
