@@ -222,7 +222,7 @@ export async function mount(root: HTMLElement): Promise<void> {
     }, 2000);
   }
 
-  function offerUndo(event: CalendarEvent): void {
+  function offerUndo(event: CalendarEvent, message = "已删除便签"): void {
     const row = document.createElement("div");
     row.className = "xm-cal__undo";
     row.innerHTML = '<span role="status"></span><button class="xm-btn" type="button">撤销</button>' +
@@ -235,7 +235,7 @@ export async function mount(root: HTMLElement): Promise<void> {
       row.remove();
     };
     undoList.append(row);
-    status.textContent = "已删除便签";
+    status.textContent = message;
     undo.focus({ preventScroll: true });
     const timer = window.setTimeout(remove, UNDO_MS);
     dismiss.addEventListener("click", remove);
@@ -329,10 +329,14 @@ export async function mount(root: HTMLElement): Promise<void> {
     return new Error(messageOf(error));
   }
 
-  function requestDesktopCopy(id: string, at?: { x: number; y: number }): Promise<boolean> {
+  function requestDesktopCopy(
+    id: string,
+    at?: { x: number; y: number },
+    move = false,
+  ): Promise<boolean> {
     const pending = desktopCopyRequests.get(id);
     if (pending) return pending;
-    const request = copyEventToDesktop(id, at).finally(() => desktopCopyRequests.delete(id));
+    const request = copyEventToDesktop(id, at, move).finally(() => desktopCopyRequests.delete(id));
     desktopCopyRequests.set(id, request);
     return request;
   }
@@ -340,6 +344,7 @@ export async function mount(root: HTMLElement): Promise<void> {
   async function copyEventToDesktop(
     id: string,
     at?: { x: number; y: number },
+    move = false,
   ): Promise<boolean> {
     const event = data.events.find((item) => item.id === id);
     if (!event) {
@@ -368,6 +373,13 @@ export async function mount(root: HTMLElement): Promise<void> {
       // 拖到桌面时把复制出来的便签直接放到松手的位置
       if (at) await api.placeNoteWindow(copy.note.id, at.x, at.y);
       desktopCopies.delete(id);
+      if (move) {
+        // 从便签墙拖出 = 移动：桌面便签落好后再删原事件，失败时至少不丢内容。
+        const moved = await removeEvent(id);
+        toast("已移到桌面");
+        offerUndo(moved, "已移到桌面");
+        return true;
+      }
       toast(at ? "已放到桌面 · 日历里的保留" : "已贴到桌面 · 日历里的保留");
       return true;
     } catch (error) {
@@ -769,7 +781,7 @@ export async function mount(root: HTMLElement): Promise<void> {
 
   /**
    * 别的窗口把便签拖到日历上：按落点找日期，再落库。
-   * 日历便签只改日期；面板便签/桌面便签则复制成一条新的日历便签，原件保留。
+   * 日历便签只改日期；桌面便签收进日历后关掉桌面窗（移动）；面板便签复制成一条日历便签，面板里保留。
    */
   async function handleNoteDrop(payload: NoteDropPayload): Promise<void> {
     if (demo || loadFailed) return;
@@ -826,8 +838,15 @@ export async function mount(root: HTMLElement): Promise<void> {
         revision,
       );
       revision = result.revision;
+      if (item.kind === "sticky") {
+        // 桌面便签拖进日历 = 收进日历：窗口隐藏，面板里的原卡片保留。
+        await api.closeNoteWindow(item.id);
+        await refresh();
+        toast("已收进 " + label + " · 桌面便签已收起");
+        return;
+      }
       await refresh();
-      toast("已放到 " + label + " · 原便签保留");
+      toast("已放到 " + label + " · 面板里保留");
     } catch (error) {
       toast((await normalizeError(error)).message);
     }

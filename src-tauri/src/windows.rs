@@ -7,8 +7,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tauri::{
-    AppHandle, Emitter, EventTarget, LogicalSize, Manager, Monitor, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder, Window,
+    AppHandle, Emitter, EventTarget, LogicalSize, Manager, Monitor, PhysicalPosition, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, Window,
 };
 
 use crate::log_line;
@@ -868,7 +868,8 @@ pub fn open_note_window(
                 payload.event()
             ));
         })
-        .additional_browser_args(WEBVIEW_ARGS);
+        .additional_browser_args(WEBVIEW_ARGS)
+        .disable_drag_drop_handler();
 
     let window = builder
         .build()
@@ -1041,6 +1042,7 @@ fn build_aux(
         .visible(false)
         .focused(focused)
         .additional_browser_args(WEBVIEW_ARGS)
+        .disable_drag_drop_handler()
         .build()
         .map_err(|err| format!("创建窗口失败：{err}"))?;
     crate::boot_log(&format!("build_aux {label}: built"));
@@ -1136,9 +1138,11 @@ fn calendar_window_size(monitor: Option<&Monitor>) -> (f64, f64) {
 }
 
 fn show_calendar(app: &AppHandle) -> tauri::Result<()> {
+    let mut created = false;
     let window = match app.get_webview_window(CALENDAR_LABEL) {
         Some(window) => window,
         None => {
+            created = true;
             let primary = app.primary_monitor().ok().flatten();
             let (width, height) = calendar_window_size(primary.as_ref());
             WebviewWindowBuilder::new(
@@ -1160,6 +1164,7 @@ fn show_calendar(app: &AppHandle) -> tauri::Result<()> {
             .maximizable(false)
             .visible(false)
             .additional_browser_args(WEBVIEW_ARGS)
+            .disable_drag_drop_handler()
             .build()?
         }
     };
@@ -1168,6 +1173,9 @@ fn show_calendar(app: &AppHandle) -> tauri::Result<()> {
         let (width, height) = calendar_window_size(Some(&monitor));
         let _ = window.set_size(LogicalSize::new(width, height));
     }
+    if created {
+        place_calendar_beside_panel(app, &window);
+    }
     if window.is_minimized()? {
         window.unminimize()?;
     }
@@ -1175,6 +1183,51 @@ fn show_calendar(app: &AppHandle) -> tauri::Result<()> {
     raise_to_front(&window, false);
     force_repaint(&window);
     Ok(())
+}
+
+/// 日历从面板打开时，默认放在面板旁边，而不是盖住面板。
+///
+/// 面板和日历都居中时，1080 宽的日历会把 420 宽的面板整个盖住；
+/// 用户想「把面板里的便签拖进日历」时根本看不到面板。这里按屏幕工作区
+/// 优先放右侧，放不下放左侧，再夹回屏幕内；已存在的日历窗口不挪，尊重用户位置。
+fn place_calendar_beside_panel(app: &AppHandle, calendar: &WebviewWindow) {
+    let Some(panel) = app.get_webview_window(PANEL_LABEL) else {
+        return;
+    };
+    if !panel.is_visible().unwrap_or(false) {
+        return;
+    }
+    let (Ok(panel_pos), Ok(panel_size), Ok(calendar_size)) = (
+        panel.outer_position(),
+        panel.outer_size(),
+        calendar.outer_size(),
+    ) else {
+        return;
+    };
+    let Ok(Some(monitor)) = calendar.current_monitor() else {
+        return;
+    };
+    let area = monitor.position();
+    let screen = monitor.size();
+    let gap = 16;
+    let total = panel_size.width as i32 + gap + calendar_size.width as i32;
+    if total <= screen.width as i32 - 16 {
+        // 面板靠左、日历贴右，两者都完整露出来，才拖得动。
+        let x = area.x + 8;
+        let y = area.y + 8;
+        let _ = panel.set_position(PhysicalPosition::new(x, y));
+        let _ = calendar.set_position(PhysicalPosition::new(x + panel_size.width as i32 + gap, y));
+        return;
+    }
+    // 屏幕太窄放不下两张：保留原来的“日历居左、面板原位”兜底。
+    let min_x = area.x + 8;
+    let max_x = (area.x + screen.width as i32 - calendar_size.width as i32 - 8).max(min_x);
+    let min_y = area.y + 8;
+    let max_y = (area.y + screen.height as i32 - calendar_size.height as i32 - 8).max(min_y);
+    let x = (panel_pos.x - calendar_size.width as i32 - gap).clamp(min_x, max_x);
+    let y = (panel_pos.y + (panel_size.height as i32 - calendar_size.height as i32) / 2)
+        .clamp(min_y, max_y);
+    let _ = calendar.set_position(PhysicalPosition::new(x, y));
 }
 
 fn window_state_error<T>(_: std::sync::PoisonError<T>) -> CalendarError {
@@ -1379,6 +1432,7 @@ pub fn open_quick(app: &AppHandle) -> Result<WebviewWindow, String> {
         .visible(false)
         .focused(true)
         .additional_browser_args(WEBVIEW_ARGS)
+        .disable_drag_drop_handler()
         .build()
         .map_err(|err| format!("创建快速记录窗口失败：{err}"))?;
     window
@@ -1452,6 +1506,7 @@ pub fn open_reminder(app: &AppHandle, id: &str) -> Result<(), String> {
         .visible(false)
         .focused(true)
         .additional_browser_args(WEBVIEW_ARGS)
+        .disable_drag_drop_handler()
         .build()
         .map_err(|err| format!("创建提醒窗口失败：{err}"))?;
     window

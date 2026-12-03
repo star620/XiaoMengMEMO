@@ -635,10 +635,14 @@ export function mountCalendarWall(root: HTMLElement, ctx: CalendarViewContext): 
       try {
         const result = await finishNoteDrag(item);
         if (result.target) return;
-        await ctx.onCopyEventToDesktop(item.id, {
-          x: Math.max(0, result.screenX - 160),
-          y: Math.max(0, result.screenY - 28),
-        });
+        await ctx.onCopyEventToDesktop(
+          item.id,
+          {
+            x: Math.max(0, result.screenX - 160),
+            y: Math.max(0, result.screenY - 28),
+          },
+          true,
+        );
       } catch (error) {
         console.warn("把日历便签拖到桌面失败", error);
       }

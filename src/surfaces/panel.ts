@@ -12,6 +12,7 @@
 import { api } from "../shared/api";
 import {
   calendarErrorMessage,
+  deleteCalendarEvent,
   isCalendarRevisionConflict,
   loadCalendar,
   openCalendarWindow,
@@ -2733,7 +2734,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     void (async () => {
       try {
         await openCalendarWindow({ view: "month", date: null });
-        await hideCurrent();
+        // 不收起面板：日历会停在面板旁边，方便把卡片直接拖进日历。
       } catch (error) {
         console.error("打开日历失败", error);
         showToast("打开日历失败，请稍后再试。");
@@ -2992,7 +2993,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
       })();
       return;
     }
-    // 日历便签拖进面板 = 复制成普通便签，日历里的那条保留
+    // 日历便签拖进面板 = 移动成普通便签，日历里那条删掉
     void (async () => {
       let createdId = "";
       try {
@@ -3008,7 +3009,30 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
         });
         // create_note 会顺手开一个窗口；放进面板后把窗口收起来，卡片留在列表里
         await api.closeNoteWindow(note.id);
-        showToast("已放进面板 · 日历里的保留");
+        let moved = false;
+        try {
+          let loaded = await loadCalendar();
+          let target = loaded.data.events.find((event) => event.id === item.id);
+          if (!target) {
+            moved = true;
+          } else {
+            try {
+              await deleteCalendarEvent(target.id, loaded.revision);
+            } catch (error) {
+              if (!isCalendarRevisionConflict(error)) throw error;
+              loaded = await loadCalendar();
+              target = loaded.data.events.find((event) => event.id === item.id);
+              if (target) await deleteCalendarEvent(target.id, loaded.revision);
+            }
+            moved = true;
+          }
+        } catch (error) {
+          console.warn("从日历移出原便签失败", error);
+        }
+        showToast(
+          moved ? "已收进面板 · 已从日历移出" : "已收进面板 · 日历里的原件没删掉",
+          3200,
+        );
       } catch (error) {
         console.error("把日历便签放进面板失败", error);
         if (createdId) {

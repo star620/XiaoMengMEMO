@@ -18,6 +18,6 @@ export interface CalendarViewContext {
   /** E 把便签拖到另一天：落库并刷新 */
   onMoveEvent(id: string, date: string): Promise<void>;
   /** 把日历便签复制成桌面便签；at 是屏幕逻辑坐标（拖到桌面时用） */
-  onCopyEventToDesktop(id: string, at?: { x: number; y: number }): Promise<boolean>;
+  onCopyEventToDesktop(id: string, at?: { x: number; y: number }, move?: boolean): Promise<boolean>;
   pendingDesktopCopy(id: string): Promise<boolean> | undefined;
 }
