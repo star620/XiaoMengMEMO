@@ -15,7 +15,7 @@ import {
 import { api } from "../../shared/api";
 import { normalizeNoteColor } from "../../shared/colors";
 import { isTauri } from "../../shared/env";
-import { subscribe } from "../../shared/events";
+import { subscribe, subscribeHere } from "../../shared/events";
 import type { NoteDropPayload } from "../../shared/drag";
 import type { Note } from "../../shared/types";
 import { closeCurrent, minimizeCurrent, startDragging } from "../../shared/window";
@@ -779,6 +779,15 @@ export async function mount(root: HTMLElement): Promise<void> {
     else openEvent(undefined, date);
   });
 
+  /** 把落库结果直接合进当前快照并重绘；只靠 refresh 会因为 revision 已相等而提前返回。 */
+  function upsertEvent(event: CalendarEvent): void {
+    const index = data.events.findIndex((item) => item.id === event.id);
+    if (index < 0) data.events.push(event);
+    else data.events[index] = event;
+    ctx.data = data;
+    render();
+  }
+
   /**
    * 别的窗口把便签拖到日历上：按落点找日期，再落库。
    * 日历便签只改日期；桌面便签收进日历后关掉桌面窗（移动）；面板便签复制成一条日历便签，面板里保留。
@@ -822,7 +831,7 @@ export async function mount(root: HTMLElement): Promise<void> {
           revision,
         );
         revision = result.revision;
-        await refresh();
+        upsertEvent(result.event);
         toast("已移到 " + label);
         return;
       }
@@ -838,14 +847,13 @@ export async function mount(root: HTMLElement): Promise<void> {
         revision,
       );
       revision = result.revision;
+      upsertEvent(result.event);
       if (item.kind === "sticky") {
         // 桌面便签拖进日历 = 收进日历：窗口隐藏，面板里的原卡片保留。
         await api.closeNoteWindow(item.id);
-        await refresh();
         toast("已收进 " + label + " · 桌面便签已收起");
         return;
       }
-      await refresh();
       toast("已放到 " + label + " · 面板里保留");
     } catch (error) {
       toast((await normalizeError(error)).message);
@@ -854,7 +862,7 @@ export async function mount(root: HTMLElement): Promise<void> {
 
   // 后端提交后会广播 calendar-changed；窗口重新聚焦时补读，覆盖跨午夜换天。
   void subscribe("calendar-changed", () => void refresh());
-  void subscribe<NoteDropPayload>("xm-note-drop", (payload) => void handleNoteDrop(payload));
+  void subscribeHere<NoteDropPayload>("xm-note-drop", (payload) => void handleNoteDrop(payload));
   void subscribe<CalendarOpenPayload>("calendar-open", (payload) => handleOpen(payload));
   window.addEventListener("focus", () => {
     void refresh();

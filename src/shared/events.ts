@@ -35,3 +35,30 @@ export async function subscribe<T = unknown>(
     return () => {};
   }
 }
+
+/**
+ * 只订阅发给当前窗口的事件（按窗口 label 过滤）。
+ * 跨窗拖拽的落点事件是 Rust 用 emit_to 发给目标窗口的，
+ * 但 listen 默认目标 Any 会把同一事件也收到；面板和日历都用它避免互相抢处理。
+ */
+export async function subscribeHere<T = unknown>(
+  name: string,
+  cb: (payload: T) => void,
+): Promise<Unlisten> {
+  try {
+    if (isTauri()) {
+      const [{ listen }, { getCurrentWindow }] = await Promise.all([
+        import("@tauri-apps/api/event"),
+        import("@tauri-apps/api/window"),
+      ]);
+      const un = await listen<T>(name, (event) => cb(event.payload), {
+        target: getCurrentWindow().label,
+      });
+      return () => un();
+    }
+    return await onAppEvent<T>(name, cb);
+  } catch (error) {
+    console.warn("订阅窗口事件失败：" + name, error);
+    return () => {};
+  }
+}

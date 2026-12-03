@@ -23,7 +23,7 @@ import type { NoteVersion, NoteVersionDetail } from "../shared/api";
 import { mountChrome } from "../shared/chrome";
 import { debounce, placePop } from "../shared/dom";
 import { icons } from "../shared/icons";
-import { subscribe } from "../shared/events";
+import { subscribe, subscribeHere } from "../shared/events";
 import { NOTE_COLORS, colorLabel, normalizeNoteColor } from "../shared/colors";
 import type { NoteColor } from "../shared/colors";
 import { hideCurrent } from "../shared/window";
@@ -1976,7 +1976,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     setScheduling(true);
     try {
       scheduleRevision ??= (await loadCalendar()).revision;
-      await saveCalendarEvent({
+      const saved = await saveCalendarEvent({
         title,
         note: Array.from(content).slice(0, CALENDAR_EVENT_NOTE_LIMIT).join(""),
         date,
@@ -1984,6 +1984,8 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
         color: normalizeNoteColor(note.color),
         remindAt: null,
       }, scheduleRevision);
+      // 记住新的 revision，下一张便签再安排时不会拿旧版本号去撞冲突。
+      scheduleRevision = saved.revision;
     } catch (error) {
       scheduleRevision = null;
       if (isCalendarRevisionConflict(error)) {
@@ -2977,7 +2979,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   void subscribe("notes-changed", () => reloadSoon());
 
   // 别的窗口把便签拖到面板上：复制一张卡片进来（原件保留）。
-  void subscribe<NoteDropPayload>("xm-note-drop", (payload) => {
+  void subscribeHere<NoteDropPayload>("xm-note-drop", (payload) => {
     const item = payload.item;
     if (item.kind === "note") return;
     if (item.kind === "sticky") {
