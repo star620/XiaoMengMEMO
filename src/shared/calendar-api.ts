@@ -38,6 +38,20 @@ interface RustEvent {
   note?: string;
 }
 
+export type CalendarEventWire = Required<RustEvent>;
+
+export function toCalendarEventWire(event: CalendarEvent): CalendarEventWire {
+  return {
+    id: event.id,
+    title: event.title,
+    date: event.date,
+    done: event.done,
+    color: event.color,
+    remind_at: event.remindAt,
+    note: event.note,
+  };
+}
+
 export interface RustCalendarSnapshot {
   revision: number;
   today: string;
@@ -106,7 +120,7 @@ function mapCourse(value: RustCourse): Course {
   };
 }
 
-function mapEvent(value: RustEvent): CalendarEvent {
+export function mapEvent(value: RustEvent): CalendarEvent {
   return {
     id: value.id,
     title: value.title ?? "",
@@ -178,10 +192,12 @@ export async function saveCalendarEvent(
 }
 
 /** 删除一条日历便签。 */
-export async function deleteCalendarEvent(id: string, expectedRevision: number): Promise<number> {
+export async function deleteCalendarEvent(
+  id: string, expectedRevision: number, expectedEvent?: CalendarEvent,
+): Promise<number> {
   const result = await invoke<{ revision: number; changed: boolean; value: boolean }>(
     "delete_calendar_event",
-    { request: { id, expected_revision: expectedRevision } },
+    { request: { id, expected_revision: expectedRevision }, expectedEvent: expectedEvent && toCalendarEventWire(expectedEvent) },
   );
   return result.revision;
 }

@@ -86,7 +86,7 @@ export const api = {
     setImageDir(snapshot.image_dir ?? "");
     return snapshot;
   },
-  saveNote: (note: Note) => call<Note>("save_note", { note }),
+  saveNote: (note: Note, base: Note) => call<Note>("save_note", { note, base }),
   /** 存一张图片（base64，不带 data: 前缀），返回文件名（图片契约 §3.1） */
   saveImage: (data: string) => call<string>("save_image", { data }),
   deleteNote: (id: string) => call<void>("delete_note", { id }),
@@ -104,6 +104,8 @@ export const api = {
     call<NoteVersionDetail>("get_note_version", { id, ts }),
   createNote: (kind: "memo" | "todo" | "vault", at?: { x: number; y: number }) =>
     call<Note>("create_note", { kind, at: at ?? null }),
+  createMemoCopy: (seed: Pick<Note, "title" | "content" | "color">) =>
+    call<Note>("create_note", { kind: "memo", at: null, seed, show: false }),
   openNoteWindow: (id: string) => call<void>("open_note_window", { id }),
   closeNoteWindow: (id: string) => call<void>("close_note_window", { id }),
   /** 把便签窗口放到屏幕上的指定位置（面板拖到桌面时用） */

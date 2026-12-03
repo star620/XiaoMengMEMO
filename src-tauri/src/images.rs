@@ -1,24 +1,20 @@
-//! 便签里的照片：base64 存盘、格式嗅探、导出带图、清理没人引用的图片。
+//! 便签里的照片：base64 存盘、格式嗅探、导出带图。
 //!
 //! 契约见 docs/images-contract.md：正文里图片占单独一行，写成 `![](xmimg:img_xxx.png)`，
 //! 真实文件放在数据目录的 images/ 里。这里**不重编码、不压缩、不生成缩略图**，
 //! 原样落盘（前端 <img> 直接显示），所以也不需要 image crate。
 
-use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::log_line;
-use crate::model::{self, Note};
-use crate::store::Store;
+use crate::model;
 
 /// 单张图片上限（解码后的字节数）
 pub const MAX_IMAGE_BYTES: usize = 15 * 1024 * 1024;
 /// base64 文本的粗略上限：15MB 数据大约 20MB base64，先卡住长度免得分配巨大字符串
 const MAX_BASE64_CHARS: usize = MAX_IMAGE_BYTES / 3 * 4 + 4096;
-/// 清理旧图片时给「刚存进来、正文还没保存」的图留的宽限期
-const GC_MIN_AGE_MS: i64 = 10 * 60 * 1000;
 /// 文件名序号：同一毫秒内连存多张也不会撞名
 static NAME_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -179,83 +175,6 @@ pub fn names_in_text(text: &str) -> Vec<String> {
     names
 }
 
-/// 收集「还被引用」的图片名：便签正文/待办/随身笔记 + 回收站 + 修改记录
-fn collect_refs(store: &Store) -> HashSet<String> {
-    let mut refs: HashSet<String> = HashSet::new();
-    for note in store.all_notes() {
-        collect_note_refs(&note, &mut refs);
-    }
-    for note in store.trash_notes() {
-        collect_note_refs(&note, &mut refs);
-    }
-    // 修改记录（history/*.json）里的旧正文也算引用：恢复到旧版本时图片还得在
-    let history_dir = store.dir().join("history");
-    if let Ok(entries) = fs::read_dir(&history_dir) {
-        for entry in entries.flatten() {
-            if let Ok(text) = fs::read_to_string(entry.path()) {
-                for name in names_in_text(&text) {
-                    refs.insert(name);
-                }
-            }
-        }
-    }
-    refs
-}
-
-fn collect_note_refs(note: &Note, refs: &mut HashSet<String>) {
-    for name in names_in_text(&note.content) {
-        refs.insert(name);
-    }
-    for todo in &note.todos {
-        for name in names_in_text(&todo.text) {
-            refs.insert(name);
-        }
-    }
-    for item in &note.items {
-        for text in [&item.label, &item.value, &item.note] {
-            for name in names_in_text(text) {
-                refs.insert(name);
-            }
-        }
-    }
-}
-
-/// 清空回收站之后调用：删掉 images/ 里再也没人引用的图片，返回删掉的张数。
-/// 宁可不删：只动 img_<16hex>.(png|jpg|webp)，且跳过最近 10 分钟写入的。
-pub fn gc(store: &Store) -> usize {
-    let refs = collect_refs(store);
-    gc_in(&store.dir().join("images"), &refs, GC_MIN_AGE_MS)
-}
-
-fn gc_in(dir: &Path, refs: &HashSet<String>, min_age_ms: i64) -> usize {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    let now = model::now_ms();
-    let mut removed = 0;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !is_image_name(&name) || refs.contains(&name) {
-            continue;
-        }
-        let too_new = entry
-            .metadata()
-            .ok()
-            .and_then(|meta| meta.modified().ok())
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|age| now - (age.as_millis() as i64) < min_age_ms)
-            .unwrap_or(false);
-        if too_new {
-            continue;
-        }
-        match fs::remove_file(entry.path()) {
-            Ok(()) => removed += 1,
-            Err(err) => log_line(format!("清理没人引用的图片失败（{name}）：{err}")),
-        }
-    }
-    removed
-}
-
 /// 导出时把正文引用到的图片复制到 <导出目录>/images/，
 /// 并把 Markdown 里的 xmimg: 改写成 images/文件名（说明文字保持不动）。
 /// 返回（改写后的 Markdown，成功复制的张数）。复制失败只记日志，不中断导出。
@@ -296,7 +215,6 @@ fn export_with_images_in(md: &str, src_dir: &Path, out_dir: &Path) -> (String, u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::NoteKind;
     use std::path::PathBuf;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -385,45 +303,5 @@ mod tests {
             .join("images")
             .join("img_0123456789abcdef.png")
             .is_file());
-    }
-
-    #[test]
-    fn 清理只删没人引用且不是刚存的图片() {
-        let dir = temp_dir("gc");
-        let old = dir.join("img_0123456789abcdef.png");
-        let kept = dir.join("img_fedcba9876543210.jpg");
-        let fresh = dir.join("img_1111222233334444.png");
-        let foreign = dir.join("我的照片.png");
-        fs::write(&old, b"old").expect("旧图");
-        fs::write(&kept, b"kept").expect("被引用的图");
-        fs::write(&fresh, b"fresh").expect("刚存的图");
-        fs::write(&foreign, b"user").expect("用户自己放的文件");
-        // 把 old / kept 的修改时间挪到很久以前，fresh 保持「刚刚」
-        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        for path in [&old, &kept] {
-            fs::File::options()
-                .write(true)
-                .open(path)
-                .expect("打开")
-                .set_modified(long_ago)
-                .expect("改时间");
-        }
-        let mut refs = HashSet::new();
-        refs.insert("img_fedcba9876543210.jpg".to_string());
-        let removed = gc_in(&dir, &refs, GC_MIN_AGE_MS);
-        assert_eq!(removed, 1);
-        assert!(!old.exists(), "没人引用且时间久远的图应该被删");
-        assert!(kept.exists(), "被引用的图不能删");
-        assert!(fresh.exists(), "刚存的图要给宽限期");
-        assert!(foreign.exists(), "不是我们命名的文件绝不删");
-    }
-
-    #[test]
-    fn 便签引用的图片名会被收集() {
-        let mut note = Note::new(NoteKind::Memo, "yellow", 1.0, None);
-        note.content = "![](xmimg:img_0123456789abcdef.png)".to_string();
-        let mut refs = HashSet::new();
-        collect_note_refs(&note, &mut refs);
-        assert!(refs.contains("img_0123456789abcdef.png"));
     }
 }

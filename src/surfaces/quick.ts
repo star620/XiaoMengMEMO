@@ -1,4 +1,5 @@
 import { api } from "../shared/api";
+import { installDraftGuard } from "../shared/draft-guard";
 import { closeCurrent } from "../shared/window";
 
 /**
@@ -39,6 +40,11 @@ export function mount(root: HTMLElement): void {
   const defaultHint = hint.textContent ?? "";
   let busy = false;
   let closing = false;
+  installDraftGuard(root, () => {
+    if (busy || (!closing && input.innerText.trim())) {
+      throw new Error("快速记录还有未保存的内容，请先保存或取消。");
+    }
+  });
 
   function placeCaretAtEnd(): void {
     const range = document.createRange();
@@ -86,10 +92,12 @@ export function mount(root: HTMLElement): void {
     try {
       const note = await api.createNote("memo");
       createdId = note.id;
-      const saved = await api.saveNote({ ...note, content, updated_at: Date.now() });
+      const saved = await api.saveNote({ ...note, content }, note);
       savedOk = true;
       await api.openNoteWindow(saved.id);
       await close();
+      input.textContent = "";
+      setBusy(false);
     } catch (error) {
       console.error("快速记录保存失败", error);
       // 先建后存失败会留下一张空纸：把刚建的便签删掉，别让面板里多一条垃圾。

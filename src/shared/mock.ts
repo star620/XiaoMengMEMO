@@ -12,6 +12,8 @@
  */
 import { mdToPlain } from "./markdown";
 import { uid } from "./dom";
+import { normalizeNoteColor } from "./colors";
+import { rebaseNoteDraft } from "./note-draft";
 import type { Note, Settings, Snapshot, TodoItem, TrashItem, VaultItem } from "./types";
 
 const STORE_KEY = "xm-mock-store-v1";
@@ -158,11 +160,9 @@ function previewOf(note: Note): string {
 function trashTitle(note: Note): string {
   const title = note.title.trim();
   if (title) return title;
+  if (note.kind === "vault") return "随身笔记";
   const first = note.content.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
   if (first) return first;
-  if (note.kind === "vault") {
-    return note.items.map((item) => item.label.trim()).find(Boolean) || "随身笔记";
-  }
   return note.kind === "todo" ? "待办" : "空便签";
 }
 
@@ -587,43 +587,27 @@ export async function mockInvoke<T>(cmd: string, args?: Record<string, unknown>)
       return { notes: store.notes, settings: store.settings } as Snapshot as T;
     }
     case "save_note": {
-      const note = a.note as Note;
-      let saved: Note = {
-        ...note,
-        repeat: typeof note.repeat === "string" ? note.repeat : "",
-        items: normalizeItems(note.items),
-        reveal: !!note.reveal,
-        updated_at: Date.now(),
-      };
-      const index = store.notes.findIndex((n) => n.id === saved.id);
-      // 跟 Rust 端一致（契约 §13.1）：锁定后 save_note 不认 title/content/todos，
-      // 只接受几何、颜色、置顶、收起这些。浏览器 mock 也照做，
-      // 否则前端"锁定后旧草稿覆盖内容"的 bug 在 mock 下看不出来。
-      const prev = index >= 0 ? store.notes[index] : null;
-      if (prev && prev.locked) {
-        saved = {
-          ...saved,
-          title: prev.title,
-          content: prev.content,
-          todos: prev.todos.map((item) => ({ ...item })),
-          // 锁定只锁内容；reveal（这张便签要不要显示明文）仍然让用户自己切
-          items: prev.items.map((item) => ({ ...item })),
-          locked: true,
-        };
+      const edit = a.note as Note;
+      const base = a.base as Note;
+      const index = store.notes.findIndex((note) => note.id === edit.id);
+      const prev = store.notes[index];
+      if (!prev || base.id !== prev.id) throw new Error("便签不存在");
+      const merged = rebaseNoteDraft(base, edit, prev);
+      const saved = merged.draft;
+      for (const field of ["title", "content", "todos", "items", "color", "font_scale", "reveal", "reminder_at", "reminder_done", "repeat"] as const) {
+        if (JSON.stringify(merged.base[field]) !== JSON.stringify(prev[field]) &&
+            JSON.stringify(saved[field]) !== JSON.stringify(prev[field])) {
+          throw new Error("便签已在别处修改，草稿尚未保存");
+        }
       }
-      // 内容真的变了，才把旧快照留进修改记录（纯改窗口位置/颜色不占历史）
-      if (
-        prev &&
-        !prev.locked &&
-        (prev.title !== saved.title ||
-          prev.content !== saved.content ||
-          JSON.stringify(prev.todos) !== JSON.stringify(saved.todos) ||
-          JSON.stringify(prev.items) !== JSON.stringify(saved.items))
-      ) {
-        pushVersion(store, prev);
-      }
-      if (index >= 0) store.notes[index] = saved;
-      else store.notes.push(saved);
+      const changedContent = prev.title !== saved.title || prev.content !== saved.content ||
+        JSON.stringify(prev.todos) !== JSON.stringify(saved.todos) ||
+        JSON.stringify(prev.items) !== JSON.stringify(saved.items);
+      if (changedContent && prev.locked) throw new Error("便签已锁定，草稿尚未保存");
+      if (changedContent) pushVersion(store, prev);
+      saved.color = normalizeNoteColor(saved.color);
+      saved.updated_at = Date.now();
+      store.notes[index] = saved;
       save(store);
       emit("notes-changed", { id: saved.id });
       return saved as T;
@@ -738,6 +722,13 @@ export async function mockInvoke<T>(cmd: string, args?: Record<string, unknown>)
         store.settings,
         (a.at as { x: number; y: number } | null) ?? null,
       );
+      const seed = a.seed as Pick<Note, "title" | "content" | "color"> | undefined;
+      if (seed) {
+        note.title = seed.title;
+        note.content = seed.content;
+        note.color = normalizeNoteColor(seed.color);
+      }
+      note.hidden = a.show === false;
       store.notes.push(note);
       save(store);
       emit("notes-changed", { id: note.id });

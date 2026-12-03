@@ -13,11 +13,13 @@ import {
   saveCourse,
 } from "../../shared/calendar-api";
 import { api } from "../../shared/api";
+import { installDraftGuard } from "../../shared/draft-guard";
+import { deleteMovedCalendarEvent, prepareCalendarCopy } from "../../shared/calendar-move";
+import type { CalendarCopy } from "../../shared/calendar-move";
 import { normalizeNoteColor } from "../../shared/colors";
 import { isTauri } from "../../shared/env";
 import { subscribe, subscribeHere } from "../../shared/events";
 import type { NoteDropPayload } from "../../shared/drag";
-import type { Note } from "../../shared/types";
 import { closeCurrent, minimizeCurrent, startDragging } from "../../shared/window";
 import type { CalendarViewContext } from "./types";
 import { mountCalendarMonth } from "./month";
@@ -144,7 +146,7 @@ export async function mount(root: HTMLElement): Promise<void> {
   let disposeWallMenu: (() => void) | undefined;
   const desktopCopyRequests = new Map<string, Promise<boolean>>();
   /** 打开失败或清理失败时，重试沿用本次创建的便签。 */
-  const desktopCopies = new Map<string, { note: Note; saved: boolean }>();
+  const desktopCopies = new Map<string, CalendarCopy>();
   let closeHintSeen = false;
   try {
     closeHintSeen = window.localStorage.getItem(CLOSE_HINT_KEY) === "1";
@@ -332,11 +334,11 @@ export async function mount(root: HTMLElement): Promise<void> {
   function requestDesktopCopy(
     id: string,
     at?: { x: number; y: number },
-    move = false,
+    moveSource?: CalendarEvent,
   ): Promise<boolean> {
     const pending = desktopCopyRequests.get(id);
     if (pending) return pending;
-    const request = copyEventToDesktop(id, at, move).finally(() => desktopCopyRequests.delete(id));
+    const request = copyEventToDesktop(id, at, moveSource).finally(() => desktopCopyRequests.delete(id));
     desktopCopyRequests.set(id, request);
     return request;
   }
@@ -344,60 +346,31 @@ export async function mount(root: HTMLElement): Promise<void> {
   async function copyEventToDesktop(
     id: string,
     at?: { x: number; y: number },
-    move = false,
+    moveSource?: CalendarEvent,
   ): Promise<boolean> {
-    const event = data.events.find((item) => item.id === id);
-    if (!event) {
+    const source = moveSource ?? data.events.find((item) => item.id === id);
+    if (!source) {
       toast("这条便签已经不在日历里了。");
       return false;
     }
-    let copy = desktopCopies.get(id);
     try {
-      if (!copy) {
-        copy = { note: await api.createNote("memo"), saved: false };
-        desktopCopies.set(id, copy);
+      const copy = await prepareCalendarCopy(desktopCopies, source);
+      if (at) await api.placeNoteWindow(copy.target.id, at.x, at.y);
+      else await api.openNoteWindow(copy.target.id);
+      if (moveSource) {
+        const removed = await deleteMovedCalendarEvent(copy.source);
+        await refresh();
+        if (removed) offerUndo(copy.source, "已移到桌面");
+        else toast("桌面便签已保存");
+      } else {
+        toast("已贴到桌面 · 日历里的保留");
       }
-      if (!copy.saved) {
-        await api.saveNote({
-          ...copy.note,
-          title: event.title,
-          content: event.note ?? "",
-          color: normalizeNoteColor(event.color),
-          pinned: false,
-          reminder_at: null,
-          updated_at: Date.now(),
-        });
-        copy.saved = true;
-      }
-      await api.openNoteWindow(copy.note.id);
-      // 拖到桌面时把复制出来的便签直接放到松手的位置
-      if (at) await api.placeNoteWindow(copy.note.id, at.x, at.y);
       desktopCopies.delete(id);
-      if (move) {
-        // 从便签墙拖出 = 移动：桌面便签落好后再删原事件，失败时至少不丢内容。
-        const moved = await removeEvent(id);
-        toast("已移到桌面");
-        offerUndo(moved, "已移到桌面");
-        return true;
-      }
-      toast(at ? "已放到桌面 · 日历里的保留" : "已贴到桌面 · 日历里的保留");
       return true;
     } catch (error) {
-      if (copy?.saved) {
-        toast("桌面便签已保存，打开失败：" + messageOf(error));
-        return false;
-      }
-      if (copy) {
-        try {
-          await api.deleteNote(copy.note.id);
-          desktopCopies.delete(id);
-        } catch (cleanupError) {
-          console.warn("清理空便签失败", cleanupError);
-          toast("保存失败，空便签清理失败：" + messageOf(cleanupError));
-          return false;
-        }
-      }
-      toast("贴到桌面失败：" + messageOf(error));
+      toast(desktopCopies.has(id)
+        ? "桌面便签已保存，日历原件保留：" + messageOf(error)
+        : "贴到桌面失败：" + messageOf(error));
       return false;
     }
   }
@@ -799,7 +772,7 @@ export async function mount(root: HTMLElement): Promise<void> {
     const day = element instanceof Element
       ? element.closest<HTMLElement>(".xm-wall__col[data-date], .xm-month__day[data-date]")
       : null;
-    const date = day?.dataset.date || selectedDate;
+    const date = day?.dataset.date;
     if (!date) {
       toast("没找到要放的日期。");
       return;
@@ -859,6 +832,12 @@ export async function mount(root: HTMLElement): Promise<void> {
       toast((await normalizeError(error)).message);
     }
   }
+
+  installDraftGuard(root, () => {
+    if (document.querySelector(".xm-cal-dialog")) {
+      throw new Error("日历仍有打开的编辑窗口，请先处理再退出。");
+    }
+  });
 
   // 后端提交后会广播 calendar-changed；窗口重新聚焦时补读，覆盖跨午夜换天。
   void subscribe("calendar-changed", () => void refresh());

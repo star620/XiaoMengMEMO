@@ -732,7 +732,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
         if (btn.disabled) return;
         if (btn.dataset.confirm !== "1") {
           btn.dataset.confirm = "1";
-          btn.textContent = "确认使用本机备份";
+          btn.textContent = "确认替换当前全部便签？";
           window.setTimeout(() => {
             if (btn.isConnected && btn.dataset.confirm === "1") {
               btn.dataset.confirm = "0";
@@ -746,11 +746,11 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
         btn.textContent = "正在恢复…";
         try {
           const count = await api.restoreFromBackup();
-          toast("已恢复 " + count + " 条便签");
+          toast(count > 0 ? "已恢复 " + count + " 条便签，恢复前数据已归档" : "本机备份没有便签");
         } catch (error) {
           console.error("从备份恢复失败", error);
           const msg = error instanceof Error ? error.message : String(error ?? "");
-          toast(msg.includes("备份") ? "还没有备份文件" : "恢复失败");
+          toast(msg || "恢复失败，当前便签已保留");
         } finally {
           restoreButtons.forEach((button) => { button.disabled = false; });
           btn.textContent = "使用本机备份";

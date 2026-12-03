@@ -1,7 +1,7 @@
 //! 给前端的命令（名字与参数必须和 src/shared/api.ts 完全一致）。
 //! 会创建窗口的命令用 async：Tauri 会把它放到工作线程，避免和 WebView2 抢主线程。
 
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::DialogExt;
 
@@ -18,7 +18,7 @@ use crate::schedule_model::{
     SaveSemesterRequest, Semester, SetCourseCancellationRequest, SetCourseReminderRequest,
 };
 use crate::schedule_store::{emit_change, Commit, ScheduleStore};
-use crate::store::{ImportResult, Store, VersionDetail, VersionMeta};
+use crate::store::{ImportResult, NoteSeed, Store, VersionDetail, VersionMeta};
 use crate::tray;
 use crate::windows;
 
@@ -127,8 +127,12 @@ pub async fn save_calendar_event(
 pub async fn delete_calendar_event(
     app: AppHandle,
     request: DeleteCalendarItemRequest,
+    expected_event: Option<CalendarEvent>,
 ) -> Result<Mutation<bool>, CalendarError> {
-    calendar_mutation(app, move |store| store.delete_event(request)).await
+    calendar_mutation(app, move |store| {
+        store.delete_event(request, expected_event.as_ref())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -187,19 +191,40 @@ pub fn save_image(app: AppHandle, data: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn save_note(app: AppHandle, note: Note) -> Result<Note, String> {
-    app.state::<Store>().save_note(&app, note)
+pub fn save_note(app: AppHandle, note: Note, base: Option<Note>) -> Result<Note, String> {
+    app.state::<Store>().save_note(&app, note, base)
+}
+
+#[tauri::command]
+pub fn acknowledge_draft_flush(window: WebviewWindow, token: u64, error: Option<String>) {
+    window
+        .state::<crate::drafts::Drafts>()
+        .acknowledge(window.label(), token, error);
 }
 
 #[tauri::command]
 pub async fn delete_note(app: AppHandle, id: String) -> Result<(), String> {
-    reminder::clear_if_showing(&app, &id);
-    let store = app.state::<Store>();
-    let removed = store.delete_note(&app, &id)?;
-    if removed {
-        windows::destroy_note_window(&app, &id);
-    }
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        let label = windows::note_label(&id);
+        crate::drafts::with_flushed(
+            &app,
+            |candidate| candidate == label,
+            false,
+            || {
+                let store = app.state::<Store>();
+                let showing = store.current_reminder().as_deref() == Some(&id);
+                if store.delete_note(&app, &id)? {
+                    if showing {
+                        windows::hide_reminder(&app);
+                    }
+                    windows::destroy_note_window(&app, &id);
+                }
+                Ok(())
+            },
+        )
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
@@ -207,11 +232,16 @@ pub async fn create_note(
     app: AppHandle,
     kind: NoteKind,
     at: Option<Point>,
+    seed: Option<NoteSeed>,
+    show: Option<bool>,
 ) -> Result<Note, String> {
     let store = app.state::<Store>();
     let point = at.map(|point| (point.x, point.y));
-    let note = store.create_note(&app, kind, point)?;
-    windows::open_note_window(&app, &note, true)?;
+    let show = show.unwrap_or(true);
+    let note = store.create_note_seeded(&app, kind, point, seed, show)?;
+    if show {
+        windows::open_note_window(&app, &note, true)?;
+    }
     Ok(note)
 }
 
@@ -229,16 +259,8 @@ pub fn restore_note(app: AppHandle, id: String) -> Result<Note, String> {
 
 #[tauri::command]
 pub fn empty_trash(app: AppHandle) -> Result<usize, String> {
-    let store = app.state::<Store>();
-    let count = store.empty_trash()?;
-    if count > 0 {
-        // 彻底删掉之后，images/ 里没人引用的图片顺手清理（宁可不删，见 images::gc）
-        let removed = crate::images::gc(&store);
-        if removed > 0 {
-            log_line(format!("清空回收站后清理了 {removed} 张没人引用的图片"));
-        }
-    }
-    Ok(count)
+    // 日历和历史备份共用附件，回收站目前无法证明某张图片已经无人引用。
+    app.state::<Store>().empty_trash()
 }
 
 // ---------- 窗口 ----------
@@ -255,16 +277,30 @@ pub async fn open_note_window(app: AppHandle, id: String) -> Result<(), String> 
 }
 
 #[tauri::command]
-pub fn close_note_window(app: AppHandle, id: String) -> Result<(), String> {
-    windows::hide_note_window(&app, &id)
+pub async fn close_note_window(app: AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || close_saved_note(&app, &id))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+pub fn close_saved_note(app: &AppHandle, id: &str) -> Result<(), String> {
+    let label = windows::note_label(id);
+    crate::drafts::with_flushed(
+        app,
+        |candidate| candidate == label,
+        false,
+        || windows::hide_note_window(app, id),
+    )
 }
 
 #[tauri::command]
 pub fn finish_note_drag(
     app: AppHandle,
+    window: WebviewWindow,
     item: crate::drag::DragItem,
+    release: Option<crate::drag::ReleasePoint>,
 ) -> Result<crate::drag::DragResult, String> {
-    crate::drag::finish_note_drag(&app, item)
+    crate::drag::finish_note_drag(&app, &window, item, release)
 }
 
 /// 把一张便签窗口放到屏幕上的指定位置（面板拖到桌面时用）。
@@ -378,8 +414,35 @@ pub async fn export_notes(app: AppHandle) -> Result<String, String> {
 
 /// 用每日备份整体恢复便签列表，返回恢复条数
 #[tauri::command]
-pub fn restore_from_backup(app: AppHandle) -> Result<usize, String> {
-    app.state::<Store>().restore_from_backup(&app)
+pub async fn restore_from_backup(app: AppHandle) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::drafts::with_flushed(&app, windows::is_note_window, false, || {
+            let store = app.state::<Store>();
+            let restored = store.restore_from_backup(&app)?;
+            if restored != 0 {
+                windows::hide_reminder(&app);
+                for (label, window) in app.webview_windows() {
+                    if let Some(id) = windows::note_id_from_label(&label) {
+                        if let Some(note) = store.note(id) {
+                            if note.hidden {
+                                let _ = window.hide();
+                            }
+                            let _ = window.set_always_on_top(note.pinned);
+                            if let Err(error) = window.eval("location.reload()") {
+                                log_line(format!("恢复后重载便签失败：{error}"));
+                                windows::destroy_note_window(&app, id);
+                            }
+                        } else {
+                            windows::destroy_note_window(&app, id);
+                        }
+                    }
+                }
+            }
+            Ok(restored)
+        })
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 // ---------- 修改记录（版本历史） ----------
@@ -489,20 +552,23 @@ pub fn close_quick(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub fn set_reminder(app: AppHandle, id: String, at: Option<i64>) -> Result<(), String> {
+    app.state::<Store>().set_reminder(&app, &id, at)?;
     reminder::clear_if_showing(&app, &id);
-    app.state::<Store>().set_reminder(&app, &id, at)
+    Ok(())
 }
 
 #[tauri::command]
 pub fn snooze_reminder(app: AppHandle, id: String, minutes: i64) -> Result<(), String> {
+    app.state::<Store>().snooze_reminder(&app, &id, minutes)?;
     reminder::clear_if_showing(&app, &id);
-    app.state::<Store>().snooze_reminder(&app, &id, minutes)
+    Ok(())
 }
 
 #[tauri::command]
 pub fn dismiss_reminder(app: AppHandle, id: String) -> Result<(), String> {
+    app.state::<Store>().dismiss_reminder(&app, &id)?;
     reminder::clear_if_showing(&app, &id);
-    app.state::<Store>().dismiss_reminder(&app, &id)
+    Ok(())
 }
 
 // ---------- 设置 / 开机自启 / 数据目录 / 退出 ----------
@@ -599,8 +665,10 @@ pub fn open_data_folder(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn quit_app(app: AppHandle) -> Result<(), String> {
-    quit_now(&app)
+pub async fn quit_app(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || quit_now(&app))
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 /// 退出应用：先把内存里的改动写盘，写不进去就**不退出**，把错误交给前端提示。
@@ -608,22 +676,20 @@ pub fn quit_app(app: AppHandle) -> Result<(), String> {
 /// 以前这里写盘失败只打日志、照样 exit(0)，用户最后几分钟的改动会悄悄丢掉；
 /// 现在失败会重试一次，还失败就返回 Err（前端弹个提示），数据比"关得爽快"重要。
 pub fn quit_now(app: &AppHandle) -> Result<(), String> {
-    if let Some(store) = app.try_state::<Store>() {
-        if let Err(first_err) = store.flush() {
-            log_line(format!("退出前写盘失败，稍后重试一次：{first_err}"));
-            // 给占用文件的程序（杀毒/索引）一点时间松手，再试一次
-            std::thread::sleep(std::time::Duration::from_millis(120));
-            if let Err(second_err) = store.flush() {
-                log_line(format!("退出前写盘再次失败，已取消退出：{second_err}"));
-                return Err(format!("保存失败，先不退出，免得丢数据：{second_err}"));
-            }
-        }
-    }
-    let app = app.clone();
-    std::thread::spawn(move || {
-        // 留一点时间让前端把未发完的保存请求发过来
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        app.exit(0);
-    });
-    Ok(())
+    crate::drafts::with_flushed(
+        app,
+        |label| {
+            windows::is_note_window(label)
+                || label == windows::QUICK_LABEL
+                || label == windows::CALENDAR_LABEL
+        },
+        true,
+        || {
+            app.state::<Store>()
+                .flush()
+                .map_err(|err| format!("保存失败，已取消退出：{err}"))?;
+            app.exit(0);
+            Ok(())
+        },
+    )
 }

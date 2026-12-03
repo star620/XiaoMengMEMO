@@ -1,6 +1,6 @@
 [package]
 name = "xiaomeng-memo"
-version = "0.2.16"
+version = "0.2.17"
 description = "小梦备忘录（待办清单）"
 authors = ["xiaomeng"]
 edition = "2021"

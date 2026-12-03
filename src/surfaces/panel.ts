@@ -12,13 +12,16 @@
 import { api } from "../shared/api";
 import {
   calendarErrorMessage,
-  deleteCalendarEvent,
+  mapEvent,
   isCalendarRevisionConflict,
   loadCalendar,
   openCalendarWindow,
   saveCalendarEvent,
 } from "../shared/calendar-api";
 import { addDays, CALENDAR_EVENT_NOTE_LIMIT, toYmd } from "../shared/calendar";
+import type { CalendarEvent } from "../shared/calendar";
+import { deleteMovedCalendarEvent, prepareCalendarCopy } from "../shared/calendar-move";
+import type { CalendarCopy } from "../shared/calendar-move";
 import type { NoteVersion, NoteVersionDetail } from "../shared/api";
 import { mountChrome } from "../shared/chrome";
 import { debounce, placePop } from "../shared/dom";
@@ -28,13 +31,8 @@ import { NOTE_COLORS, colorLabel, normalizeNoteColor } from "../shared/colors";
 import type { NoteColor } from "../shared/colors";
 import { hideCurrent } from "../shared/window";
 import { copyText } from "../shared/clipboard";
-import {
-  currentWindowLabel,
-  dragWasHandled,
-  finishNoteDrag,
-  setDragData,
-} from "../shared/drag";
-import type { DragItem, DragResult, NoteDropPayload } from "../shared/drag";
+import { finishNoteDrag, installNoteDrag } from "../shared/drag";
+import type { NoteDropPayload } from "../shared/drag";
 import {
   clockTime,
   fromDateTimeLocalValue,
@@ -329,8 +327,6 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
 
   /** 全部便签（已排序）：置顶优先，其余按更新时间倒序 */
   let notes: Note[] = [];
-  /** 正在拖出去的便签；dragstart 记下，dragend 才解析落点 */
-  let dragItem: DragItem | null = null;
   /** 刚拖完的那一下 click 要吞掉，否则会顺手把便签打开 */
   let dragEndedAt = 0;
   /** 过滤后的结果 */
@@ -611,11 +607,23 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     return parts.join("");
   }
 
+  const calendarCopies = new Map<string, CalendarCopy>();
+  const calendarMoves = new Set<string>();
+  let calendarMoveUndo: CalendarEvent | null = null;
+
+  function offerCalendarMoveUndo(source: CalendarEvent): void {
+    showToast("已收进面板 · 撤销移出日历", UNDO_TTL);
+    toastEl.style.pointerEvents = "auto";
+    toastEl.style.cursor = "pointer";
+    calendarMoveUndo = source;
+  }
+
   // ---------- 通用提示 ----------
   /** 普通提示（不能点）；撤销提示另外用 showUndoToast，会打开点击 */
   function showToast(text: string, ms = 2200): void {
     // 普通 toast 会顶掉批量撤销，撤销机会就作废了
     clearBatchUndo();
+    calendarMoveUndo = null;
     toastEl.textContent = text;
     toastEl.dataset.show = "1";
     toastEl.style.pointerEvents = "none";
@@ -626,6 +634,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     window.clearTimeout(toastTimer);
     window.clearTimeout(undoHideTimer);
     toastTimer = window.setTimeout(() => {
+      calendarMoveUndo = null;
       toastEl.dataset.show = "0";
     }, ms);
   }
@@ -650,6 +659,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
       return;
     }
     clearBatchUndo();
+    calendarMoveUndo = null;
     undoPending = pending;
     undoShownFor = pending.noteId;
     toastEl.textContent = "已删除 · 撤销";
@@ -1502,7 +1512,6 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     card.setAttribute("aria-selected", "false");
     card.dataset.pick = "0";
     // 多选时整卡点击是勾选，不参与拖拽；随身笔记的口令不往外拖
-    card.draggable = !multi && mode === "list" && view.note.kind !== "vault";
 
     // 多选圆点：只有多选模式才显示（data-multi 在列表容器上），勾选态由 data-pick 驱动
     const pick = document.createElement("span");
@@ -1753,7 +1762,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     busy = true;
     try {
       // 换色走 save_note（后端自己 bump 更新时间）；只改颜色不会记一条修改记录
-      await Promise.all(targets.map((note) => api.saveNote({ ...note, color })));
+      await Promise.all(targets.map((note) => api.saveNote({ ...note, color }, note)));
       showToast("已改成" + colorLabel(color) + " · " + targets.length + " 张");
       await loadAll();
     } catch (error) {
@@ -1785,6 +1794,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   // 批量撤销：只活 5 秒，点 toast 恢复。单张删除仍走 undo.ts（便签窗口也能看到那条撤销）
   function startBatchUndo(ids: string[]): void {
     clearBatchUndo();
+    calendarMoveUndo = null;
     batchUndo = {
       ids: ids.slice(),
       timer: window.setTimeout(() => {
@@ -2253,7 +2263,7 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     try {
       const note = await api.createNote("memo");
       createdId = note.id;
-      await api.saveNote({ ...note, content: clipped, updated_at: Date.now() });
+      await api.saveNote({ ...note, content: clipped }, note);
       savedOk = true;
       // 后端 create_note 已经建好窗口（此时多半还没加载完），这里只是确保它浮到前面
       await api.openNoteWindow(note.id);
@@ -2382,66 +2392,40 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   }
 
   // ---------- 事件 ----------
-  // 把面板便签拖到桌面或其他窗口。拖拽本身交给浏览器，
-  // 松手时再请 Rust 看光标下面是哪个窗口（见 src/shared/drag.ts）。
-  listEl.addEventListener("dragstart", (event) => {
-    if (mode !== "list" || multi) {
-      event.preventDefault();
-      return;
-    }
-    const target = event.target as HTMLElement;
-    const card = target.closest<HTMLElement>(".xm-card");
-    const id = card?.dataset.id;
-    if (!id) return;
-    const note = notes.find((item) => item.id === id);
-    if (!note || note.kind === "vault") return;
-    const view = toView(note);
-    dragEndedAt = Date.now();
-    dragItem = {
-      kind: "note",
-      id: note.id,
-      title: view.title,
-      text:
-        note.kind === "todo"
-          ? note.todos
-              .map((todo) => (todo.done ? "[x] " : "[ ] ") + todo.text)
-              .join("\n")
+  installNoteDrag(listEl, {
+    start(event) {
+      if (mode !== "list" || multi || !(event.target instanceof Element) ||
+        event.target.closest("button, input, textarea, a")) return null;
+      const card = event.target.closest<HTMLElement>(".xm-card");
+      const note = notes.find((item) => item.id === card?.dataset.id);
+      if (!card || !note || note.kind === "vault") return null;
+      return { element: card, item: {
+        kind: "note",
+        id: note.id,
+        title: toView(note).title,
+        text: note.kind === "todo"
+          ? note.todos.map((todo) => (todo.done ? "[x] " : "[ ] ") + todo.text).join("\n")
           : note.content,
-      color: note.color,
-      date: null,
-      done: false,
-      source: "",
-    };
-    void currentWindowLabel().then((label) => {
-      if (dragItem && dragItem.id === note.id) dragItem.source = label;
-    });
-    setDragData(event, dragItem);
-  });
-
-  listEl.addEventListener("dragend", (event) => {
-    const item = dragItem;
-    dragItem = null;
-    if (!item) return;
-    dragEndedAt = Date.now();
-    // 面板内部没有接收拖放的区域；被别处接手时也不用管。
-    if (dragWasHandled(event)) return;
-    void (async () => {
-      if (!item.source) item.source = await currentWindowLabel();
-      try {
-        const result: DragResult = await finishNoteDrag(item);
-        if (result.target) return;
-        // 落在桌面：把这张便签的窗口开在鼠标松手的位置
+        color: note.color,
+        date: null,
+        done: false,
+        source: "",
+      } };
+    },
+    end() {
+      dragEndedAt = Date.now();
+    },
+    drop({ item }, event) {
+      void finishNoteDrag(item, event).then(async (result) => {
+        if (result.destination !== "desktop") return;
         await api.placeNoteWindow(
-          item.id,
-          Math.max(0, result.screenX - 160),
-          Math.max(0, result.screenY - 28),
+          item.id, Math.max(0, result.screenX - 160), Math.max(0, result.screenY - 28),
         );
         showToast("已放到桌面");
-      } catch (error) {
-        console.error("拖到桌面失败", error);
+      }).catch((error) => {
         showToast("拖到桌面失败：" + errorBrief(error), 3200);
-      }
-    })();
+      });
+    },
   });
 
   listEl.addEventListener("click", (event) => {
@@ -2794,6 +2778,17 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
 
   toastEl.addEventListener("click", () => {
     // 多张删除的撤销由面板自己管（undo.ts 只存一条，装不下集合）
+    if (calendarMoveUndo) {
+      const source = calendarMoveUndo;
+      calendarMoveUndo = null;
+      void loadCalendar().then(({ revision }) => saveCalendarEvent({ ...source, id: undefined }, revision))
+        .then(() => showToast("已恢复日历原件"))
+        .catch(() => {
+          offerCalendarMoveUndo(source);
+          toastEl.textContent = "恢复失败 · 点击重试";
+        });
+      return;
+    }
     if (batchUndo) {
       void undoBatchDelete();
       return;
@@ -2995,56 +2990,23 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
       })();
       return;
     }
-    // 日历便签拖进面板 = 移动成普通便签，日历里那条删掉
+    if (!item.event || calendarMoves.has(item.id)) return;
+    const source = mapEvent(item.event);
+    calendarMoves.add(item.id);
     void (async () => {
-      let createdId = "";
       try {
-        const note = await api.createNote("memo");
-        createdId = note.id;
-        await api.saveNote({
-          ...note,
-          title: item.title,
-          content: item.text,
-          color: normalizeNoteColor(item.color),
-          reminder_at: null,
-          updated_at: Date.now(),
-        });
-        // create_note 会顺手开一个窗口；放进面板后把窗口收起来，卡片留在列表里
-        await api.closeNoteWindow(note.id);
-        let moved = false;
-        try {
-          let loaded = await loadCalendar();
-          let target = loaded.data.events.find((event) => event.id === item.id);
-          if (!target) {
-            moved = true;
-          } else {
-            try {
-              await deleteCalendarEvent(target.id, loaded.revision);
-            } catch (error) {
-              if (!isCalendarRevisionConflict(error)) throw error;
-              loaded = await loadCalendar();
-              target = loaded.data.events.find((event) => event.id === item.id);
-              if (target) await deleteCalendarEvent(target.id, loaded.revision);
-            }
-            moved = true;
-          }
-        } catch (error) {
-          console.warn("从日历移出原便签失败", error);
-        }
-        showToast(
-          moved ? "已收进面板 · 已从日历移出" : "已收进面板 · 日历里的原件没删掉",
-          3200,
-        );
+        const copy = await prepareCalendarCopy(calendarCopies, source);
+        const removed = await deleteMovedCalendarEvent(copy.source);
+        calendarCopies.delete(item.id);
+        if (removed) offerCalendarMoveUndo(copy.source);
+        else showToast("已收进面板");
       } catch (error) {
-        console.error("把日历便签放进面板失败", error);
-        if (createdId) {
-          try {
-            await api.deleteNote(createdId);
-          } catch (cleanupError) {
-            console.error("清理复制失败的便签", cleanupError);
-          }
-        }
-        showToast("放进面板失败：" + errorBrief(error), 3200);
+        const detail = errorBrief(calendarErrorMessage(error));
+        showToast(calendarCopies.has(item.id)
+          ? "已收进面板 · 日历原件保留：" + detail
+          : "放进面板失败：" + detail, 3200);
+      } finally {
+        calendarMoves.delete(item.id);
       }
     })();
   });

@@ -9,13 +9,14 @@
  * 说明：窗口的边框/透明/置顶由 Rust 端负责；这个文件只管纸面里的 DOM 与交互。
  */
 import { api } from "../shared/api";
+import { copyNote, rebaseNoteDraft } from "../shared/note-draft";
+import { installDraftGuard } from "../shared/draft-guard";
 import { clamp, debounce, query, uid } from "../shared/dom";
 import { icons } from "../shared/icons";
 import { isTauri } from "../shared/env";
 import { onAppEvent } from "../shared/events";
 import { startDragging, watchWindowState, closeCurrent } from "../shared/window";
-import { currentWindowLabel, finishNoteDrag, miniDragImage, setDragData } from "../shared/drag";
-import type { DragItem } from "../shared/drag";
+import { finishNoteDrag, installNoteDrag } from "../shared/drag";
 import { playCheckSound } from "../shared/sound";
 import { clockTime, dueShortLabel, fromDateTimeLocalValue, reminderLabel, toDateTimeLocalValue } from "../shared/format";
 import { mdIsEmpty, mdToHtml, mdToPlain } from "../shared/markdown";
@@ -62,20 +63,19 @@ export async function mount(root: HTMLElement, ctx: { noteId: string }): Promise
   // ---------- 1. 取数据 ----------
   const snapshot = await api.getSnapshot();
   let note = ctx.noteId ? snapshot.notes.find((n) => n.id === ctx.noteId) : undefined;
-  if (!note) note = snapshot.notes[0]; // 浏览器调试：不带 id 时随便打开一张
-  if (!note) note = await api.createNote("memo");
+  if (!note && isTauri()) {
+    root.textContent = "这张便签已不在当前列表。";
+    return;
+  }
+  if (!note) note = snapshot.notes[0] ?? await api.createNote("memo");
   let settings: Settings = snapshot.settings;
-  /** 编辑中的草稿：所有修改先落在 draft，再整体保存 */
-  let draft: Note = {
-    ...note,
-    repeat: note.repeat ?? "",
-    todos: note.todos.map((t) => ({ ...t })),
-    items: (note.items ?? []).map((item) => ({ ...item })),
-    reveal: !!note.reveal,
-  };
+  let base = copyNote(note);
+  let draft = copyNote(note);
   let dirty = false;
-// 正在写盘的那次保存：关闭窗口时必须等它落地，否则 Ctrl+S 后立刻关窗会把新便签丢掉
-let currentSave: Promise<void> | null = null;
+  let editRevision = 0;
+  let refreshTicket = 0;
+  let currentSave: Promise<boolean> | null = null;
+  const pendingImages = new Set<Promise<void>>();
   /** 忽略较早的异步响应，防止连点时把最新选择改回去。 */
   let collapseRequest = 0;
   let sizeRequest = 0;
@@ -107,9 +107,6 @@ let currentSave: Promise<void> | null = null;
   let sizeIntentTimer = 0;
   /** resize 事件节流用 */
   let sizeIntentCheckTimer = 0;
-  let saving = false;
-  /** 保存飞行中又被要求保存（自动保存/重复提醒等）：本次结束后补写一次，别丢改动 */
-  let retryAfterSave = false;
   /** 正文现在是不是"排版后的渲染态"（点一下会退回原文编辑态） */
   let mdRendered = false;
   /** 上一次渲染用的源码，用来判断保存回来后要不要重排 */
@@ -194,7 +191,7 @@ let currentSave: Promise<void> | null = null;
     "</div>";
 
   root.innerHTML =
-    '<div class="xm-note" data-kind="' + draft.kind + '" data-color="' + draft.color + '" data-pinned="0" data-editing="0" data-collapsed="0" data-locked="0">' +
+    '<div class="xm-note" data-pinned="0" data-editing="0" data-collapsed="0" data-locked="0">' +
     '<div class="xm-note__paper">' +
     '<div class="xm-note__drag" data-tauri-drag-region title="按住拖动便签"></div>' +
     '<div class="xm-note__lock" title="已锁定：只能看不能改" aria-hidden="true" hidden>' + icons.lock + "</div>" +
@@ -211,7 +208,7 @@ let currentSave: Promise<void> | null = null;
     '<div class="xm-note__foot"><span class="xm-note__meta"></span>' +
     (draft.kind === "vault"
       ? ""
-      : '<button class="xm-note__grip" type="button" draggable="true" title="拖到日历或面板" aria-label="拖动便签到日历或面板">⠿</button>') +
+      : '<button class="xm-note__grip" type="button" title="拖到日历或面板" aria-label="拖动便签到日历或面板">⠿</button>') +
     "</div>" +
     '<div class="xm-size-veil" aria-hidden="true"></div>' +
     popHint + menuPopHtml + duePopHtml +
@@ -306,7 +303,6 @@ let currentSave: Promise<void> | null = null;
   const metaEl = query<HTMLElement>(root, ".xm-note__meta");
   const gripEl = root.querySelector<HTMLButtonElement>(".xm-note__grip");
   /** 这次拖出去的内容；松手后请 Rust 判断落在哪个窗口 */
-  let dragOutItem: DragItem | null = null;
   const toastEl = query<HTMLElement>(root, ".xm-toast");
   const remindPop = query<HTMLElement>(root, '[data-pop="remind"]');
   const menuPop = query<HTMLElement>(root, '[data-pop="menu"]');
@@ -362,83 +358,54 @@ let currentSave: Promise<void> | null = null;
     draft.title = titleInput.value;
   }
 
-  async function saveNoteInner(showToast = true): Promise<void> {
-    scheduleSave.cancel();
-    if (!dirty) return;
-    // 上一次保存还在飞行中：先记下"还要再存一次"，等它结束立刻补写。
-    // 旧代码在这里直接 return，导致重复提醒这类改动被静默丢掉（用户 m02364）。
-    if (saving) {
-      retryAfterSave = true;
-      return;
-    }
-    collect();
-    dirty = false;
-    saving = true;
-    let failed = false;
-    const windowRevision = collapseRequest + sizeRequest;
-    try {
-      const saved = await api.saveNote({ ...draft, updated_at: Date.now() });
-      if (!dirty) {
-        draft = {
-          ...saved,
-          ...localWindowState(windowRevision),
-          repeat: saved.repeat ?? "",
-          todos: saved.todos.map((t) => ({ ...t })),
-          items: (saved.items ?? []).map((item) => ({ ...item })),
-          reveal: !!saved.reveal,
-        };
-        renderFromNote();
-        if (showToast) toast("已保存");
-      } else {
-        // 保存期间又改了：不能用这次响应覆盖本地草稿，否则 repeat / color / pinned
-        // 这些不来自 DOM 的字段会被旧值回滚，补保存也救不回来。
-        draft.updated_at = saved.updated_at;
-      }
-    } catch (error) {
-      // 保存失败：标记回 dirty，下一次输入/失焦会重试
-      failed = true;
-      retryAfterSave = false;
-      dirty = true;
-      console.error("保存便签失败", error);
-      if (showToast) toast("保存失败");
-    } finally {
-      saving = false;
-      // 保存期间来的新改动（或刚才被 saving 挡掉的那次）结束后立刻补写一次；
-      // 失败时不补，避免后端/磁盘异常时死循环重试。
-      if (!failed && (dirty || retryAfterSave)) {
-        retryAfterSave = false;
-        void saveNote(false);
-      }
-    }
+  function trackImage(task: Promise<void>): void {
+    pendingImages.add(task);
+    void task.finally(() => pendingImages.delete(task));
   }
 
-  /**
-   * 保存并返回这次写盘的 Promise。
-   * 已有保存在飞时只标记补写，并把那次 Promise 交回去：关闭窗口要等它落地。
-   */
-  function saveNote(showToast = true): Promise<void> {
-    if (saving) {
-      retryAfterSave = true;
-      return currentSave ?? Promise.resolve();
+  async function drainSaves(): Promise<boolean> {
+    while (dirty) {
+      scheduleSave.cancel();
+      collect();
+      const sent = copyNote(draft);
+      const windowRevision = collapseRequest + sizeRequest;
+      dirty = false;
+      try {
+        const saved = await api.saveNote(sent, base);
+        if (dirty) collect();
+        const next = rebaseNoteDraft(sent, dirty ? draft : sent, saved);
+        base = next.base;
+        draft = { ...next.draft, ...localWindowState(windowRevision) };
+        if (!dirty) renderFromNote();
+      } catch (error) {
+        dirty = true;
+        console.error("保存便签失败", error);
+        toast(typeof error === "string" ? error : "保存失败，草稿已留在便签");
+        return false;
+      }
     }
-    const task = saveNoteInner(showToast).finally(() => {
-      if (currentSave === task) currentSave = null;
+    return true;
+  }
+
+  function saveNote(showToast = true): Promise<boolean> {
+    if (!currentSave) {
+      const task = drainSaves().finally(() => {
+        if (currentSave === task) currentSave = null;
+      });
+      currentSave = task;
+    }
+    return currentSave.then((saved) => {
+      if (saved && showToast) toast("已保存");
+      return saved;
     });
-    currentSave = task;
-    return task;
   }
 
-  /** 关窗/隐藏前的收尾：先等飞行中的保存，再把还没写盘的改动补完。 */
   async function flushBeforeClose(): Promise<void> {
-    // 保存失败时 dirty 会一直是 true；最多补 8 次，避免关窗卡死。
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      if (saving && currentSave) {
-        await currentSave;
-        continue;
-      }
-      if (!dirty && !retryAfterSave) return;
-      await saveNote(false);
-    }
+    await Promise.all([repeatQueue, windowChanges, ...pendingImages]);
+    if (draft.kind === "vault" && vaultEditingId) commitVaultEdit();
+    const pendingTodo = newRowInput();
+    if (pendingTodo?.value.trim() && !draft.locked) commitNewRow(pendingTodo, false);
+    if (!await saveNote(false)) throw new Error("便签保存失败，草稿仍在窗口。");
   }
 
   const scheduleSave = debounce(() => {
@@ -447,6 +414,7 @@ let currentSave: Promise<void> | null = null;
 
   function markDirty(): void {
     dirty = true;
+    editRevision += 1;
     updateMeta();
   }
 
@@ -1431,7 +1399,7 @@ let currentSave: Promise<void> | null = null;
       const image = imageFileFrom(clipboard);
       if (image) {
         event.preventDefault();
-        void attachImageFile(image);
+        trackImage(attachImageFile(image));
         return;
       }
       event.preventDefault();
@@ -1711,7 +1679,7 @@ let currentSave: Promise<void> | null = null;
       if (!file) return;
       event.preventDefault();
       event.stopPropagation();
-      void attachImageFile(file, event.clientX, event.clientY);
+      trackImage(attachImageFile(file, event.clientX, event.clientY));
     });
   }
 
@@ -1896,8 +1864,8 @@ let currentSave: Promise<void> | null = null;
         const snapshot = await api.getSnapshot();
         const fresh = snapshot.notes.find((n) => n.id === draft.id);
         if (fresh) {
-          draft.reminder_at = fresh.reminder_at;
-          draft.reminder_done = fresh.reminder_done;
+          base.reminder_at = draft.reminder_at = fresh.reminder_at;
+          base.reminder_done = draft.reminder_done = fresh.reminder_done;
         }
         // 重复必须有起点：还没有提醒时间就自动设一个，并在 toast 里说清楚
         let startAt: number | null = null;
@@ -1912,7 +1880,7 @@ let currentSave: Promise<void> | null = null;
         }
         draft.repeat = repeat;
         markDirty();
-        await saveNote(false);
+        if (!await saveNote(false)) return;
         if (!repeat) toast("已设为不重复");
         else if (startAt) toast(repeatLabel(repeat) + " · " + reminderLabel(startAt) + " 起");
         else toast("重复：" + repeatLabel(repeat));
@@ -2011,17 +1979,13 @@ let currentSave: Promise<void> | null = null;
   );
 
   async function setReminderAt(ts: number): Promise<void> {
-    try {
-      await api.setReminder(draft.id, ts);
-      draft.reminder_at = ts;
-      draft.reminder_done = false;
-      remindBtn.dataset.active = "1";
-      closePopover();
-      toast("提醒 " + clockTime(ts));
-    } catch (error) {
-      console.error("设置提醒失败", error);
-      toast("设置失败");
-    }
+    draft.reminder_at = ts;
+    draft.reminder_done = false;
+    markDirty();
+    if (!await saveNote(false)) return;
+    remindBtn.dataset.active = "1";
+    closePopover();
+    toast("提醒 " + clockTime(ts));
   }
 
   remindPop.addEventListener("click", (event) => {
@@ -2059,7 +2023,6 @@ let currentSave: Promise<void> | null = null;
     if (target.closest('[data-act="remind-clear"]')) {
       void (async () => {
         try {
-          await api.setReminder(draft.id, null);
           draft.reminder_at = null;
           draft.reminder_done = false;
           // 清除提醒时重复也一起清掉，免得下次设提醒还沿用旧重复（契约 §12.3）
@@ -2067,7 +2030,7 @@ let currentSave: Promise<void> | null = null;
           updateRepeatButtons();
           remindBtn.dataset.active = "0";
           markDirty();
-          await saveNote(false);
+          if (!await saveNote(false)) return;
           closePopover();
           toast("已清除提醒");
         } catch (error) {
@@ -2284,8 +2247,15 @@ let currentSave: Promise<void> | null = null;
     }
     if (target.closest('[data-act="close"]')) {
       void (async () => {
-        if (dirty) await saveNote(false);
-        await closeCurrent();
+        try {
+          if (isTauri()) await api.closeNoteWindow(draft.id);
+          else {
+            await flushBeforeClose();
+            await closeCurrent();
+          }
+        } catch (error) {
+          toast(error instanceof Error ? error.message : String(error));
+        }
       })();
     }
   });
@@ -2297,43 +2267,18 @@ let currentSave: Promise<void> | null = null;
     void startDragging();
   });
 
-  // 小握把：把这张便签拖到日历某天或面板里（拖影用一张小纸条，别拿整窗挡落点）。
-  gripEl?.addEventListener("dragstart", (event) => {
-    if (draft.locked) {
-      event.preventDefault();
-      return;
-    }
-    collect();
-    const item: DragItem = {
-      kind: "sticky",
-      id: draft.id,
-      title: draft.title,
-      text: draft.content,
-      color: draft.color,
-      date: null,
-      done: false,
-      source: "",
-    };
-    dragOutItem = item;
-    void currentWindowLabel().then((label) => {
-      if (dragOutItem && dragOutItem.id === draft.id) dragOutItem.source = label;
-    });
-    setDragData(event, item, miniDragImage(item));
-  });
-
-  gripEl?.addEventListener("dragend", () => {
-    const item = dragOutItem;
-    dragOutItem = null;
-    if (!item) return;
-    void (async () => {
-      if (!item.source) item.source = await currentWindowLabel();
-      try {
-        // 落在面板/日历由对方处理；落在桌面不移动窗口，避免手滑就把便签挪走。
-        await finishNoteDrag(item);
-      } catch (error) {
-        console.warn("拖动便签失败", error);
-      }
-    })();
+  if (gripEl) installNoteDrag(gripEl, {
+    start() {
+      if (draft.locked) return null;
+      collect();
+      return { element: gripEl, item: {
+        kind: "sticky", id: draft.id, title: draft.title, text: draft.content,
+        color: draft.color, date: null, done: false, source: "",
+      } };
+    },
+    drop({ item }, event) {
+      void finishNoteDrag(item, event).catch((error) => console.warn("拖动便签失败", error));
+    },
   });
 
   void watchWindowState((state) => {
@@ -2344,32 +2289,7 @@ let currentSave: Promise<void> | null = null;
     void api.saveWindowState(draft.id, state);
   });
 
-  // 关闭窗口前确保内容落库（Tauri 会先拦下 close，存完再关）。
-  // 关键：Ctrl+S 会把 dirty 立刻置为 false、但写盘还在飞；只判断 dirty 会放行关窗，
-  // 新便签就可能在 IPC 返回前被销毁（用户 m16575）。这里改成等 currentSave 落地。
-  if (isTauri()) {
-    void (async () => {
-      const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      const win = getCurrentWindow();
-      let closing = false;
-      await win.onCloseRequested(async (event) => {
-        if (closing) return;
-        if (draft.kind === "vault" && vaultEditingId) commitVaultEdit();
-        if (!dirty && !saving && !retryAfterSave) return;
-        event.preventDefault();
-        await flushBeforeClose();
-        closing = true;
-        await win.close();
-      });
-    })();
-  }
-  window.addEventListener("beforeunload", () => {
-    // 正在改的随身笔记条目先收进 draft，否则关窗就丢了
-    if (draft.kind === "vault" && vaultEditingId) commitVaultEdit();
-    if (!dirty) return;
-    collect();
-    void api.saveNote({ ...draft, updated_at: Date.now() });
-  });
+  installDraftGuard(root, flushBeforeClose);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "hidden") return;
     if (draft.kind === "vault" && vaultEditingId) commitVaultEdit();
@@ -2398,9 +2318,7 @@ let currentSave: Promise<void> | null = null;
       event.preventDefault();
       // 正在改随身笔记条目：先把输入框里的内容收进来，再一起存
       if (draft.kind === "vault" && vaultEditingId) commitVaultEdit();
-      // 没有改动也给个反馈：用户按了保存，就该看到"已保存"
-      if (!dirty || saving) toast("已保存");
-      else void saveNote(true);
+      void saveNote(true);
       return;
     }
     if (event.key === "Escape") {
@@ -2996,26 +2914,23 @@ let currentSave: Promise<void> | null = null;
     if (content) resizeObserver.observe(content);
   }
 
-  // 外部改动（面板里改颜色、后端补发提醒等）：没在编辑就刷新当前便签
+  // 只在草稿和焦点都没有变化时应用异步快照。
   void onAppEvent<{ id?: string }>("notes-changed", (payload) => {
-    if (dirty) return;
-    // notes-changed 有时不带 id（整库变动，例如从修改记录恢复）：这时也要刷新当前便签
     if (payload?.id && payload.id !== draft.id) return;
-    const active = document.activeElement;
-    if (active && (active === editor || root.contains(active))) return;
-    void (async () => {
-      const windowRevision = collapseRequest + sizeRequest;
-      const fresh = (await api.getSnapshot()).notes.find((n) => n.id === draft.id);
-      if (!fresh) return;
-      draft = {
-        ...fresh,
-        ...localWindowState(windowRevision),
-        todos: fresh.todos.map((t) => ({ ...t })),
-        items: (fresh.items ?? []).map((item) => ({ ...item })),
-        reveal: !!fresh.reveal,
-      };
+    if (dirty || currentSave || root.contains(document.activeElement) || root.inert) return;
+    const id = draft.id;
+    const expected = editRevision;
+    const ticket = ++refreshTicket;
+    const windowRevision = collapseRequest + sizeRequest;
+    void api.getSnapshot().then((snapshot) => {
+      const fresh = snapshot.notes.find((note) => note.id === id);
+      if (!fresh || draft.id !== id || expected !== editRevision || ticket !== refreshTicket ||
+          dirty || currentSave || root.contains(document.activeElement) || root.inert) return;
+      base = copyNote(fresh);
+      draft = { ...copyNote(fresh), ...localWindowState(windowRevision) };
       renderFromNote();
-    })();
+      if (mdRendered) renderMarkdown();
+    }).catch((error) => console.error("刷新便签失败", error));
   });
   void onAppEvent<Settings>("settings-changed", (next) => {
     if (next) settings = { ...settings, ...next };

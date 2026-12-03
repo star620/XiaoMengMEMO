@@ -237,7 +237,16 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
                 let _ = create_and_open(&app, NoteKind::Todo);
             }
             "show_all" => windows::show_all_notes(&app),
-            "hide_all" => windows::hide_all_notes(&app),
+            "hide_all" => {
+                if let Err(err) =
+                    crate::drafts::with_flushed(&app, windows::is_note_window, false, || {
+                        windows::hide_all_notes(&app)
+                    })
+                {
+                    log_line(format!("隐藏全部便签失败：{err}"));
+                    crate::hotkey::show_failure(&app, &err);
+                }
+            }
             "panel" => {
                 if let Err(err) = windows::open_panel(&app) {
                     log_line(format!("打开面板失败：{err}"));
@@ -261,6 +270,7 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
                 // 退出前写盘失败时取消退出：宁可多点一次，也别把用户刚写的东西弄丢
                 if let Err(err) = commands::quit_now(&app) {
                     log_line(format!("退出失败：{err}"));
+                    crate::hotkey::show_failure(&app, &err);
                 }
             }
             other => log_line(format!("未知托盘菜单项：{other}")),

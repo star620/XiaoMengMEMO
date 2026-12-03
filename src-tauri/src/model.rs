@@ -19,7 +19,7 @@ pub enum NoteKind {
 }
 
 /// 待办清单里的一条
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TodoItem {
     #[serde(default)]
     pub id: String,
@@ -116,11 +116,7 @@ impl Note {
             todos: Vec::new(),
             items: Vec::new(),
             reveal: false,
-            color: if color.trim().is_empty() {
-                default_color()
-            } else {
-                color.to_string()
-            },
+            color: normalize_note_color(color),
             pinned: false,
             locked: false,
             x: at.map(|point| point.0),
@@ -216,7 +212,6 @@ impl Default for Settings {
 /// 一次取回给前端的数据：全部便签 + 设置 + 图片目录
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Snapshot {
-    #[serde(default)]
     pub notes: Vec<Note>,
     #[serde(default)]
     pub settings: Settings,
@@ -273,6 +268,14 @@ pub struct TrashItem {
 }
 
 /// 合法的重复提醒方式：空串 / daily / weekdays / weekly；其它值一律当「不重复」
+pub fn normalize_note_color(value: &str) -> String {
+    let color = value.trim().to_ascii_lowercase();
+    match color.as_str() {
+        "yellow" | "pink" | "mint" | "sky" | "lavender" | "rose" => color,
+        _ => default_color(),
+    }
+}
+
 pub fn normalize_repeat(value: &str) -> String {
     match value.trim().to_ascii_lowercase().as_str() {
         "daily" => "daily".to_string(),

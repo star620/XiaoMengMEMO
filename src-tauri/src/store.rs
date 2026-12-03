@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -81,6 +81,13 @@ pub struct ImportResult {
     pub skipped: usize,
 }
 
+#[derive(Deserialize)]
+pub struct NoteSeed {
+    pub title: String,
+    pub content: String,
+    pub color: String,
+}
+
 /// 上一次写滚动快照的 Unix 秒（内存记录）：避免每次保存都扫一遍 backups 目录
 static LAST_SNAPSHOT_SECS: AtomicU64 = AtomicU64::new(0);
 
@@ -106,6 +113,7 @@ fn welcome_text(hotkey: &str) -> String {
 }
 
 /// 全部内存状态，统一放在一把锁后面
+#[derive(Clone)]
 pub struct AppState {
     pub notes: Vec<Note>,
     pub settings: Settings,
@@ -140,14 +148,11 @@ pub fn data_dir() -> PathBuf {
     CHOSEN
         .get_or_init(|| {
             let mut candidates: Vec<PathBuf> = Vec::new();
-            if let Ok(appdata) = std::env::var("APPDATA") {
-                if !appdata.trim().is_empty() {
-                    candidates.push(PathBuf::from(appdata).join("XiaoMengMemo"));
-                }
-            }
-            if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                if !local.trim().is_empty() {
-                    candidates.push(PathBuf::from(local).join("XiaoMengMemo"));
+            for name in ["APPDATA", "LOCALAPPDATA"] {
+                if let Some(path) = std::env::var_os(name).map(PathBuf::from) {
+                    if path.is_absolute() {
+                        candidates.push(path.join("XiaoMengMemo"));
+                    }
                 }
             }
             if let Ok(exe) = std::env::current_exe() {
@@ -159,6 +164,20 @@ pub fn data_dir() -> PathBuf {
                 candidates.push(cwd.join("XiaoMengMemo"));
             }
 
+            if let Some(candidate) = candidates.iter().find(|dir| {
+                [
+                    "notes.json",
+                    "notes.bak.json",
+                    "notes.recover.json",
+                    "trash.json",
+                ]
+                .iter()
+                .any(|name| path_might_exist(&dir.join(name)))
+                    || rolling_backups(dir).map_or(true, |paths| !paths.is_empty())
+            }) {
+                // 有数据的目录不可写时交给 Store 报错，不能切成另一套空库。
+                return candidate.clone();
+            }
             for candidate in candidates.iter() {
                 match probe_writable(candidate) {
                     Ok(()) => {
@@ -202,21 +221,14 @@ fn probe_writable(dir: &Path) -> Result<(), String> {
 
 impl Store {
     /// 打开数据仓库：读盘 → 校验 → 首次运行写一份默认数据
-    pub fn open() -> Store {
+    pub fn open() -> Result<Store, String> {
         let dir = data_dir();
-        if let Err(err) = fs::create_dir_all(&dir) {
-            log_line(format!("创建数据目录失败（{}）：{err}", dir.display()));
-        }
+        fs::create_dir_all(&dir).map_err(|err| format!("无法打开便签目录：{err}"))?;
         let notes_path = dir.join("notes.json");
         let bak_path = dir.join("notes.bak.json");
         let trash_path = dir.join("trash.json");
-        let (notes, settings, fresh) = load_data(&notes_path, &bak_path);
-        let mut trash = load_trash(&trash_path);
-        // 回收站只保留最近 30 天：太久没恢复的条目在启动时清掉
-        let before = trash.len();
-        let cutoff = model::now_ms() - TRASH_KEEP_MS;
-        trash.retain(|entry| entry.deleted_at > cutoff);
-        let pruned = trash.len() != before;
+        let (notes, settings, fresh) = load_data(&notes_path, &bak_path)?;
+        let trash = load_trash(&trash_path)?;
         let store = Store {
             state: Mutex::new(AppState {
                 notes,
@@ -233,19 +245,21 @@ impl Store {
         };
         store.init_snapshot_clock();
         if fresh {
-            let state = store.lock();
-            if let Err(err) = store.persist(&state) {
-                log_line(format!("写入初始数据失败：{err}"));
+            store.persist(&store.lock())?;
+        }
+        {
+            let mut trash = store.lock_trash();
+            let cutoff = model::now_ms() - TRASH_KEEP_MS;
+            let mut retained = trash.clone();
+            retained.retain(|entry| entry.deleted_at > cutoff);
+            if retained.len() != trash.len() {
+                match store.persist_trash(&retained) {
+                    Ok(()) => *trash = retained,
+                    Err(err) => log_line(format!("清理过期回收站失败：{err}")),
+                }
             }
         }
-        if pruned {
-            let trash = store.lock_trash();
-            if let Err(err) = store.persist_trash(trash.as_slice()) {
-                log_line(format!("清理过期回收站失败：{err}"));
-            }
-            log_line("回收站里超过 30 天的条目已清理");
-        }
-        store
+        Ok(store)
     }
 
     /// 数据目录
@@ -329,17 +343,41 @@ impl Store {
         kind: NoteKind,
         at: Option<(f64, f64)>,
     ) -> Result<Note, String> {
+        self.create_note_seeded(app, kind, at, None, true)
+    }
+
+    pub fn create_note_seeded(
+        &self,
+        app: &AppHandle,
+        kind: NoteKind,
+        at: Option<(f64, f64)>,
+        seed: Option<NoteSeed>,
+        show: bool,
+    ) -> Result<Note, String> {
         let note = {
-            let mut state = self.lock();
+            let mut committed = self.lock();
+            let mut state = committed.clone();
             let settings = state.settings.clone();
-            let note = Note::new(
+            let mut note = Note::new(
                 kind,
                 &settings.default_color,
                 settings.default_font_scale,
                 at,
             );
+            if let Some(seed) = seed {
+                if kind != NoteKind::Memo
+                    || seed.title.chars().count() > 200
+                    || seed.content.chars().count() > 200_000
+                {
+                    return Err("目标便签无法完整保存这份内容。".into());
+                }
+                note.title = seed.title;
+                note.content = seed.content;
+                note.color = model::normalize_note_color(&seed.color);
+            }
+            note.hidden = !show;
             state.notes.push(note.clone());
-            self.persist_then_clean(&mut state)?;
+            self.commit(&mut committed, state)?;
             note
         };
         self.emit_notes_changed(app);
@@ -349,7 +387,8 @@ impl Store {
     /// 首次启动的欢迎便签：快捷键、颜色和字号跟当前设置走，不改已有正文。
     pub fn seed_welcome_note(&self, app: &AppHandle) -> Result<Note, String> {
         let note = {
-            let mut state = self.lock();
+            let mut committed = self.lock();
+            let mut state = committed.clone();
             let settings = state.settings.clone();
             let mut note = Note::new(
                 NoteKind::Memo,
@@ -360,22 +399,29 @@ impl Store {
             note.title = "你好，我是小梦".to_string();
             note.content = welcome_text(&settings.hotkey_new_note);
             state.notes.push(note.clone());
-            self.persist_then_clean(&mut state)?;
+            self.commit(&mut committed, state)?;
             note
         };
         self.emit_notes_changed(app);
         Ok(note)
     }
 
-    /// 保存便签：存在则覆盖，不存在则追加
-    pub fn save_note(&self, app: &AppHandle, note: Note) -> Result<Note, String> {
-        let saved = self.save_note_core(note)?;
+    pub fn save_note(
+        &self,
+        app: &AppHandle,
+        note: Note,
+        base: Option<Note>,
+    ) -> Result<Note, String> {
+        let (saved, reminder_changed) = self.save_note_core(note, base)?;
+        if reminder_changed {
+            crate::reminder::clear_if_showing(app, &saved.id);
+        }
         self.emit_notes_changed(app);
         Ok(saved)
     }
 
     /// 保存的核心逻辑（不 emit 事件，方便单测直接调用）
-    fn save_note_core(&self, mut note: Note) -> Result<Note, String> {
+    fn save_note_core(&self, mut note: Note, base: Option<Note>) -> Result<(Note, bool), String> {
         if note.content.chars().count() > 200_000 {
             return Err("便签内容太长啦（最多 20 万字）".to_string());
         }
@@ -385,62 +431,31 @@ impl Store {
         if note.items.len() > 1000 {
             return Err("随身笔记条目太多啦（最多 1000 条）".to_string());
         }
-        note.updated_at = model::now_ms();
         note.font_scale = model::clamp_font_scale(note.font_scale);
-        // 只做合法性归一化，不再因为「还没定提醒时间」把 repeat 清掉：
-        // 用户可能先选「每天」再由前端补上起点时间，中间任何一次保存都不该丢掉这个选择。
+        note.color = model::normalize_note_color(&note.color);
         note.repeat = model::normalize_repeat(&note.repeat);
-        if note.color.trim().is_empty() {
-            note.color = "yellow".to_string();
-        }
         if note.title.chars().count() > 200 {
             note.title = note.title.chars().take(200).collect();
         }
-        if note.id.trim().is_empty() {
-            note.id = model::new_id("note");
+        let mut state = self.lock();
+        let index = self.index_of(&state, &note.id)?;
+        let previous = &state.notes[index];
+        let saved = merge_note_edit(previous, note, base)?;
+        let mut candidate = state.clone();
+        let reminder_changed = (saved.reminder_at, saved.reminder_done, &saved.repeat)
+            != (
+                previous.reminder_at,
+                previous.reminder_done,
+                &previous.repeat,
+            );
+        if reminder_changed {
+            candidate.reminded.remove(&saved.id);
         }
-        {
-            let mut state = self.lock();
-            // 先把旧状态克隆出来：历史记录要用，而且后面会改 state.notes
-            let previous = state.notes.iter().find(|item| item.id == note.id).cloned();
-            // 创建时间、窗口位置大小、是否隐藏都由后端维护：
-            // 前端只是保存正文，可能传来旧的 / 空的几何信息，不能让它覆盖真实状态
-            if let Some(existing) = previous.as_ref() {
-                note.x = existing.x;
-                note.y = existing.y;
-                note.width = existing.width;
-                note.height = existing.height;
-                note.collapsed = existing.collapsed;
-                note.hidden = existing.hidden;
-                note.created_at = existing.created_at;
-                // 锁定状态也由后端说了算（前端可能传来旧快照里的 false）
-                note.locked = existing.locked;
-                if existing.locked {
-                    // 锁定便签只允许改外观/位置/提醒，正文一律沿用后端已有的内容
-                    note.title = existing.title.clone();
-                    note.content = existing.content.clone();
-                    note.todos = existing.todos.clone();
-                    // 随身笔记的条目也算正文；眼睛的开合（reveal）只是显示方式，跟随前端
-                    note.items = existing.items.clone();
-                }
-            } else if note.created_at <= 0 {
-                note.created_at = model::now_ms();
-            }
-            // 写新值之前，把「旧状态」记进修改记录（内容没变会自动跳过，失败也不影响保存）
-            if let Some(previous) = previous.as_ref() {
-                self.record_version(previous, &note);
-            }
-            let index = state
-                .notes
-                .iter()
-                .position(|existing| existing.id == note.id);
-            match index {
-                Some(index) => state.notes[index] = note.clone(),
-                None => state.notes.push(note.clone()),
-            }
-            self.persist_then_clean(&mut state)?;
-        }
-        Ok(note)
+        candidate.notes[index] = saved.clone();
+        let previous = previous.clone();
+        self.commit(&mut state, candidate)?;
+        self.record_version(&previous, &saved);
+        Ok((saved, reminder_changed))
     }
 
     // ---------- 修改记录（版本历史） ----------
@@ -601,7 +616,8 @@ impl Store {
             return Err("没找到这个历史版本".to_string());
         };
         let (previous, restored) = {
-            let mut state = self.lock();
+            let mut committed = self.lock();
+            let mut state = committed.clone();
             let index = self.index_of(&state, id)?;
             let previous = state.notes[index].clone();
             let note = &mut state.notes[index];
@@ -611,7 +627,7 @@ impl Store {
             note.items = version.items;
             note.updated_at = model::now_ms();
             let restored = note.clone();
-            self.persist_then_clean(&mut state)?;
+            self.commit(&mut committed, state)?;
             (previous, restored)
         };
         // 恢复也要先把"恢复前的当前内容"记一版，否则这次恢复会把还没存进历史的正文直接冲掉
@@ -642,37 +658,30 @@ impl Store {
             return Ok(false);
         };
         let removed_note = state.notes[index].clone();
-        {
-            // 先落回收站，再动便签列表：两步之间出错也能回滚，不会把便签弄丢
-            let mut trash = self.lock_trash();
-            trash.insert(
-                0,
-                TrashEntry {
-                    note: removed_note.clone(),
-                    deleted_at: model::now_ms(),
-                },
-            );
-            if let Err(err) = self.persist_trash(trash.as_slice()) {
-                trash.remove(0);
-                return Err(err);
-            }
+        let mut trash = self.lock_trash();
+        let mut next_trash = trash.clone();
+        next_trash.insert(
+            0,
+            TrashEntry {
+                note: removed_note,
+                deleted_at: model::now_ms(),
+            },
+        );
+        self.persist_trash(&next_trash)?;
+        let mut candidate = state.clone();
+        candidate.notes.remove(index);
+        candidate.reminded.remove(id);
+        if candidate.current_reminder.as_deref() == Some(id) {
+            candidate.current_reminder = None;
         }
-        state.notes.remove(index);
-        state.reminded.remove(id);
-        if state.current_reminder.as_deref() == Some(id) {
-            state.current_reminder = None;
-        }
-        if let Err(err) = self.persist_then_clean(&mut state) {
-            // 便签列表写盘失败：把便签放回内存，回收站里的那条也撤掉
-            state.notes.insert(index, removed_note);
-            let mut trash = self.lock_trash();
-            trash.retain(|entry| entry.note.id != id);
-            if let Err(trash_err) = self.persist_trash(trash.as_slice()) {
+        if let Err(err) = self.commit(&mut state, candidate) {
+            if let Err(trash_err) = self.persist_trash(&trash) {
+                *trash = next_trash;
                 log_line(format!("回滚回收站失败：{trash_err}"));
             }
             return Err(err);
         }
-        drop(state);
+        *trash = next_trash;
         Ok(true)
     }
 
@@ -687,7 +696,11 @@ impl Store {
             .map(|entry| TrashItem {
                 id: entry.note.id.clone(),
                 kind: entry.note.kind,
-                title: entry.note.window_title(),
+                title: if entry.note.kind == NoteKind::Vault && entry.note.title.trim().is_empty() {
+                    "随身笔记".into()
+                } else {
+                    entry.note.window_title()
+                },
                 preview: trash_preview(&entry.note),
                 deleted_at: entry.deleted_at,
             })
@@ -708,10 +721,7 @@ impl Store {
             .iter()
             .position(|entry| entry.note.id == id)
             .ok_or_else(|| format!("回收站里没有这张便签：{id}"))?;
-        let TrashEntry {
-            mut note,
-            deleted_at,
-        } = trash.remove(index);
+        let mut note = trash[index].note.clone();
         note.hidden = false;
         note.pinned = false;
         note.updated_at = model::now_ms();
@@ -719,28 +729,18 @@ impl Store {
         if state.notes.iter().any(|existing| existing.id == note.id) {
             note.id = model::new_id("note");
         }
-        state.notes.push(note.clone());
-        if let Err(err) = self.persist_then_clean(&mut state) {
-            // 写盘失败：把便签塞回回收站，内存状态也退回去
-            state.notes.retain(|existing| existing.id != note.id);
-            trash.insert(index, TrashEntry { note, deleted_at });
-            return Err(err);
-        }
-        if let Err(err) = self.persist_trash(trash.as_slice()) {
-            // 便签已经恢复了，这里失败只影响回收站文件，记日志即可
+        let mut candidate = state.clone();
+        candidate.notes.push(note.clone());
+        self.commit(&mut state, candidate)?;
+        let mut next_trash = trash.clone();
+        next_trash.remove(index);
+        if let Err(err) = self.persist_trash(&next_trash) {
+            // 主文件已经恢复；保留回收项，内存与磁盘保持一致。
             log_line(format!("恢复便签后清理回收站失败：{err}"));
+        } else {
+            *trash = next_trash;
         }
-        drop(trash);
-        drop(state);
         Ok(note)
-    }
-
-    /// 回收站里的完整便签（清理没人引用的图片时用：回收站里的图还要留着，能恢复）
-    pub fn trash_notes(&self) -> Vec<Note> {
-        self.lock_trash()
-            .iter()
-            .map(|entry| entry.note.clone())
-            .collect()
     }
 
     /// 清空回收站，返回清掉的条数
@@ -750,19 +750,20 @@ impl Store {
         if count == 0 {
             return Ok(0);
         }
+        self.persist_trash(&[])?;
         trash.clear();
-        self.persist_trash(trash.as_slice())?;
         Ok(count)
     }
 
     /// 设置置顶（窗口的 always_on_top 由命令层同步）
     pub fn set_pinned(&self, app: &AppHandle, id: &str, pinned: bool) -> Result<(), String> {
         {
-            let mut state = self.lock();
+            let mut committed = self.lock();
+            let mut state = committed.clone();
             let index = self.index_of(&state, id)?;
             state.notes[index].pinned = pinned;
             state.notes[index].updated_at = model::now_ms();
-            self.persist_then_clean(&mut state)?;
+            self.commit(&mut committed, state)?;
         }
         self.emit_notes_changed(app);
         Ok(())
@@ -771,7 +772,8 @@ impl Store {
     /// 标记窗口显示/隐藏（隐藏的便签下次启动不自动打开窗口）
     pub fn set_hidden(&self, app: &AppHandle, ids: &[String], hidden: bool) -> Result<(), String> {
         let changed = {
-            let mut state = self.lock();
+            let mut committed = self.lock();
+            let mut state = committed.clone();
             let mut changed = false;
             for note in state.notes.iter_mut() {
                 if ids.iter().any(|id| id == &note.id) && note.hidden != hidden {
@@ -780,7 +782,7 @@ impl Store {
                 }
             }
             if changed {
-                self.persist_then_clean(&mut state)?;
+                self.commit(&mut committed, state)?;
             }
             changed
         };
@@ -799,7 +801,8 @@ impl Store {
     ) -> Result<bool, String> {
         let note = self.note(id).ok_or_else(|| format!("便签不存在：{id}"))?;
         open(&note)?;
-        let mut state = self.lock();
+        let mut committed = self.lock();
+        let mut state = committed.clone();
         let note = state
             .notes
             .iter_mut()
@@ -810,7 +813,7 @@ impl Store {
         }
         note.hidden = false;
         state.dirty = true;
-        self.persist_then_clean(&mut state)?;
+        self.commit(&mut committed, state)?;
         Ok(true)
     }
 
@@ -850,14 +853,15 @@ impl Store {
             return Err("窗口位置不是有效数字，已忽略".to_string());
         }
         {
-            let mut state = self.lock();
+            let mut committed = self.lock();
+            let mut state = committed.clone();
             let index = match state.notes.iter().position(|note| note.id == id) {
                 Some(index) => index,
                 None => return Ok(()), // 便签可能刚被删掉，忽略即可
             };
             let record_size = !crate::windows::is_size_changing(&crate::windows::note_label(id));
             apply_window_geometry(&mut state.notes[index], rect, record_size);
-            self.persist_then_clean(&mut state)?;
+            self.commit(&mut committed, state)?;
         }
         Ok(())
     }
@@ -876,7 +880,8 @@ impl Store {
         expanded_height: Option<f64>,
     ) -> Result<Note, String> {
         let note = {
-            let mut state = self.lock();
+            let mut committed = self.lock();
+            let mut state = committed.clone();
             let index = self.index_of(&state, id)?;
             if collapsed && !state.notes[index].collapsed {
                 if let Some(height) = expanded_height {
@@ -898,7 +903,7 @@ impl Store {
             state.notes[index].collapsed = collapsed;
             state.notes[index].updated_at = model::now_ms();
             let note = state.notes[index].clone();
-            self.persist_then_clean(&mut state)?;
+            self.commit(&mut committed, state)?;
             note
         };
         self.emit_notes_changed(app);
@@ -921,13 +926,14 @@ impl Store {
             return Err("便签大小不是有效尺寸，已忽略".to_string());
         }
         let note = {
-            let mut state = self.lock();
+            let mut committed = self.lock();
+            let mut state = committed.clone();
             let index = self.index_of(&state, id)?;
             state.notes[index].width = Some(width);
             state.notes[index].height = Some(height);
             state.notes[index].updated_at = model::now_ms();
             let note = state.notes[index].clone();
-            self.persist_then_clean(&mut state)?;
+            self.commit(&mut committed, state)?;
             note
         };
         self.emit_notes_changed(app);
@@ -937,12 +943,13 @@ impl Store {
     /// 锁定 / 解锁一张便签。锁定后 save_note 会守住正文，不允许前端拿旧快照覆盖
     pub fn set_locked(&self, app: &AppHandle, id: &str, locked: bool) -> Result<Note, String> {
         let note = {
-            let mut state = self.lock();
+            let mut committed = self.lock();
+            let mut state = committed.clone();
             let index = self.index_of(&state, id)?;
             state.notes[index].locked = locked;
             state.notes[index].updated_at = model::now_ms();
             let note = state.notes[index].clone();
-            self.persist_then_clean(&mut state)?;
+            self.commit(&mut committed, state)?;
             note
         };
         self.emit_notes_changed(app);
@@ -1093,28 +1100,34 @@ impl Store {
     /// 从每日备份（notes.bak.json）整体恢复便签列表，返回恢复条数。
     /// 用备份里的快照替换当前 notes（备份是完整快照，前端已做二次确认）。
     pub fn restore_from_backup(&self, app: &AppHandle) -> Result<usize, String> {
-        if !self.bak_path.exists() {
-            return Err("还没有备份文件（每天第一次保存时会自动备份一份）".to_string());
+        let count = self.restore_from_backup_inner()?;
+        if count != 0 {
+            self.emit_notes_changed(app);
         }
-        let text =
-            fs::read_to_string(&self.bak_path).map_err(|err| format!("读取备份失败：{err}"))?;
-        let mut snapshot: Snapshot = serde_json::from_str(&text)
-            .map_err(|err| format!("备份文件读不出来（可能已损坏）：{err}"))?;
-        sanitize(&mut snapshot);
+        Ok(count)
+    }
+
+    fn restore_from_backup_inner(&self) -> Result<usize, String> {
+        let mut state = self.lock();
+        let bytes = read_optional(&self.bak_path)
+            .map_err(|err| format!("无法读取备份：{err}"))?
+            .ok_or("还没有本机备份。")?;
+        let snapshot = decode_snapshot(&bytes).map_err(|err| format!("备份无效：{err}"))?;
         let count = snapshot.notes.len();
-        // 备份里什么都没有就当作没恢复，别把当前列表整个清空
         if count == 0 {
             return Ok(0);
         }
-        {
-            let mut state = self.lock();
-            // 任务书要求「替换」：备份是完整快照，整体换回去（前端已做二次确认）
-            state.notes = snapshot.notes;
-            state.reminded.clear();
-            state.current_reminder = None;
-            self.persist_then_clean(&mut state)?;
-        }
-        self.emit_notes_changed(app);
+        let archive = self.dir.join("backups").join(format!(
+            "notes-before-restore-{}.json",
+            model::new_id("copy")
+        ));
+        write_atomic(&archive, &Self::encode_state(&state)?)
+            .map_err(|err| format!("无法归档恢复前的便签：{err}"))?;
+        let mut candidate = state.clone();
+        candidate.notes = snapshot.notes;
+        candidate.reminded.clear();
+        candidate.current_reminder = None;
+        self.commit(&mut state, candidate)?;
         Ok(count)
     }
 
@@ -1146,7 +1159,18 @@ impl Store {
             }
         };
 
-        // 复用启动时的脏数据清洗：补 id/时间、夹紧尺寸和字号、丢掉非法坐标
+        for note in &notes {
+            let id = note.id.trim();
+            if !id.is_empty()
+                && (id.len() > 80
+                    || !id
+                        .bytes()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_')))
+            {
+                return Err("备份含不支持的便签 ID。原数据已保留。".into());
+            }
+        }
+        // 复用启动时的清洗和从旧格式读取的默认值。
         let mut snapshot = Snapshot {
             notes,
             settings: Settings::default(),
@@ -1159,7 +1183,8 @@ impl Store {
             skipped: 0,
         };
         {
-            let mut state = self.lock();
+            let mut committed = self.lock();
+            let mut state = committed.clone();
             let mut seen: HashSet<String> =
                 state.notes.iter().map(|note| note.id.clone()).collect();
             for mut note in snapshot.notes {
@@ -1179,7 +1204,7 @@ impl Store {
             if result.imported == 0 {
                 return Ok(result);
             }
-            self.persist_then_clean(&mut state)?;
+            self.commit(&mut committed, state)?;
         }
         self.emit_notes_changed(app);
         Ok(result)
@@ -1203,9 +1228,7 @@ impl Store {
         mut settings: Settings,
     ) -> Result<Settings, String> {
         settings.default_font_scale = model::clamp_font_scale(settings.default_font_scale);
-        if settings.default_color.trim().is_empty() {
-            settings.default_color = "yellow".to_string();
-        }
+        settings.default_color = model::normalize_note_color(&settings.default_color);
         settings.hotkey_new_note = settings.hotkey_new_note.trim().to_string();
         settings.hotkey_show_panel = settings.hotkey_show_panel.trim().to_string();
         settings.hotkey_quick = settings.hotkey_quick.trim().to_string();
@@ -1218,9 +1241,10 @@ impl Store {
             return Err("纸色设置只能是 auto / day / night（跟随时间 / 浅色 / 深色）".to_string());
         }
         {
-            let mut state = self.lock();
+            let mut committed = self.lock();
+            let mut state = committed.clone();
             state.settings = settings.clone();
-            self.persist_then_clean(&mut state)?;
+            self.commit(&mut committed, state)?;
         }
         let _ = app.emit(EVENT_SETTINGS_CHANGED, settings.clone());
         Ok(settings)
@@ -1264,13 +1288,14 @@ impl Store {
     /// 设置/清除提醒时间（at 为 None 表示清除）
     pub fn set_reminder(&self, app: &AppHandle, id: &str, at: Option<i64>) -> Result<(), String> {
         {
-            let mut state = self.lock();
+            let mut committed = self.lock();
+            let mut state = committed.clone();
             let index = self.index_of(&state, id)?;
             state.notes[index].reminder_at = at;
             state.notes[index].reminder_done = false;
             state.notes[index].updated_at = model::now_ms();
             state.reminded.remove(id);
-            self.persist_then_clean(&mut state)?;
+            self.commit(&mut committed, state)?;
         }
         self.emit_notes_changed(app);
         Ok(())
@@ -1280,13 +1305,14 @@ impl Store {
     pub fn snooze_reminder(&self, app: &AppHandle, id: &str, minutes: i64) -> Result<(), String> {
         let minutes = minutes.clamp(1, 24 * 60);
         {
-            let mut state = self.lock();
+            let mut committed = self.lock();
+            let mut state = committed.clone();
             let index = self.index_of(&state, id)?;
             state.notes[index].reminder_at = Some(model::now_ms() + minutes * 60_000);
             state.notes[index].reminder_done = false;
             state.notes[index].updated_at = model::now_ms();
             state.reminded.remove(id);
-            self.persist_then_clean(&mut state)?;
+            self.commit(&mut committed, state)?;
         }
         self.emit_notes_changed(app);
         Ok(())
@@ -1295,7 +1321,8 @@ impl Store {
     /// 知道了：不重复就标记已提醒；重复提醒则算出下一次并重新武装
     pub fn dismiss_reminder(&self, app: &AppHandle, id: &str) -> Result<(), String> {
         {
-            let mut state = self.lock();
+            let mut committed = self.lock();
+            let mut state = committed.clone();
             let index = self.index_of(&state, id)?;
             let note = &mut state.notes[index];
             let repeat = model::normalize_repeat(&note.repeat);
@@ -1324,7 +1351,7 @@ impl Store {
             if state.current_reminder.as_deref() == Some(id) {
                 state.current_reminder = None;
             }
-            self.persist_then_clean(&mut state)?;
+            self.commit(&mut committed, state)?;
         }
         self.emit_notes_changed(app);
         Ok(())
@@ -1342,17 +1369,27 @@ impl Store {
 
     /// 写盘 + 每日备份
     fn persist(&self, state: &AppState) -> Result<(), String> {
+        let data = Self::encode_state(state)?;
+        write_atomic(&self.notes_path, &data).map_err(|err| format!("写入数据失败：{err}"))?;
+        self.backup_daily(&data);
+        self.snapshot_roll(&data);
+        Ok(())
+    }
+
+    fn encode_state(state: &AppState) -> Result<Vec<u8>, String> {
         // image_dir 是给前端拼 URL 用的运行时信息，不写进文件（避免把本机绝对路径存到 notes.json）
         let snapshot = Snapshot {
             notes: state.notes.clone(),
             settings: state.settings.clone(),
             image_dir: String::new(),
         };
-        let data =
-            serde_json::to_vec_pretty(&snapshot).map_err(|err| format!("序列化数据失败：{err}"))?;
-        write_atomic(&self.notes_path, &data).map_err(|err| format!("写入数据失败：{err}"))?;
-        self.backup_daily();
-        self.snapshot_roll();
+        serde_json::to_vec_pretty(&snapshot).map_err(|err| format!("序列化数据失败：{err}"))
+    }
+
+    fn commit(&self, state: &mut AppState, mut candidate: AppState) -> Result<(), String> {
+        self.persist(&candidate)?;
+        candidate.dirty = false;
+        *state = candidate;
         Ok(())
     }
 
@@ -1385,20 +1422,11 @@ impl Store {
         LAST_SNAPSHOT_SECS.store(latest, Ordering::Relaxed);
     }
 
-    /// 写盘成功才清脏标记；失败时保持 dirty=true 并上抛，
-    /// 让下一次定时 flush / 退出流程一定会重试（否则用户的改动会静默丢失）。
+    /// 对已经明确留在内存的几何更新执行刷盘。命令候选使用 commit。
     fn persist_then_clean(&self, state: &mut AppState) -> Result<(), String> {
-        match self.persist(state) {
-            Ok(()) => {
-                state.dirty = false;
-                Ok(())
-            }
-            Err(err) => {
-                state.dirty = true;
-                log_line(format!("保存失败，稍后会重试：{err}"));
-                Err(err)
-            }
-        }
+        self.persist(state)?;
+        state.dirty = false;
+        Ok(())
     }
 
     /// 滚动快照：每 2 分钟最多一份，保留最近 40 份（约 80 分钟的历史）。
@@ -1407,7 +1435,7 @@ impl Store {
     /// 真出事了（不管是程序 bug 还是手抖）还能从 backups/ 里捞回来。
     /// 是否到点看内存里的 LAST_SNAPSHOT_SECS，保存热路径不扫目录；
     /// 只有真的要写新快照时才读一次 backups/ 做清理。
-    fn snapshot_roll(&self) {
+    fn snapshot_roll(&self, data: &[u8]) {
         let Some(dir) = self.notes_path.parent() else {
             return;
         };
@@ -1424,7 +1452,7 @@ impl Store {
             return;
         }
         let target = backup_dir.join(format!("notes-{now}.json"));
-        if let Err(err) = copy_measured(&self.notes_path, &target) {
+        if let Err(err) = write_atomic(&target, data) {
             log_line(format!("滚动快照失败：{err}"));
             return;
         }
@@ -1449,7 +1477,7 @@ impl Store {
     }
 
     /// 每天备份一次（按备份文件修改时间判断，超过 24 小时才覆盖）
-    fn backup_daily(&self) {
+    fn backup_daily(&self, data: &[u8]) {
         let due = match fs::metadata(&self.bak_path) {
             Ok(meta) => match meta.modified() {
                 Ok(modified) => modified
@@ -1463,7 +1491,7 @@ impl Store {
         if !due {
             return;
         }
-        if let Err(err) = copy_measured(&self.notes_path, &self.bak_path) {
+        if let Err(err) = write_atomic(&self.bak_path, data) {
             log_line(format!("每日备份失败：{err}"));
         }
     }
@@ -1512,27 +1540,23 @@ fn format_ms(ms: i64) -> String {
 }
 
 /// 读回收站：文件不存在就当空；文件损坏就改名留档（不覆盖用户数据）后当空
-fn load_trash(path: &Path) -> Vec<TrashEntry> {
-    if !path.exists() {
-        return Vec::new();
-    }
+fn load_trash(path: &Path) -> Result<Vec<TrashEntry>, String> {
     match fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<TrashFile>(&text) {
             Ok(mut file) => {
                 sanitize_trash(&mut file.items);
-                file.items
+                Ok(file.items)
             }
             Err(err) => {
                 log_line(format!("回收站文件损坏（{}）：{err}", path.display()));
-                let broken = path.with_file_name(format!("trash.corrupt-{}.json", model::now_ms()));
-                let _ = fs::rename(path, broken);
-                Vec::new()
+                let broken =
+                    path.with_file_name(format!("trash.corrupt-{}.json", model::new_id("copy")));
+                fs::rename(path, broken).map_err(|err| format!("无法保全损坏的回收站：{err}"))?;
+                Ok(Vec::new())
             }
         },
-        Err(err) => {
-            log_line(format!("读取回收站失败（{}）：{err}", path.display()));
-            Vec::new()
-        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(format!("读取回收站失败，原文件已保留：{err}")),
     }
 }
 
@@ -1543,11 +1567,7 @@ fn sanitize_trash(items: &mut Vec<TrashEntry>) {
     items.retain_mut(|entry| {
         entry.note.repeat = model::normalize_repeat(&entry.note.repeat);
         entry.note.font_scale = model::clamp_font_scale(entry.note.font_scale);
-        entry.note.color = if entry.note.color.trim().is_empty() {
-            "yellow".to_string()
-        } else {
-            entry.note.color.trim().to_string()
-        };
+        entry.note.color = model::normalize_note_color(&entry.note.color);
         if entry.note.title.chars().count() > 200 {
             entry.note.title = entry.note.title.chars().take(200).collect();
         }
@@ -1571,19 +1591,15 @@ fn sanitize_trash(items: &mut Vec<TrashEntry>) {
 /// 回收站列表的一行摘要：正文压平空白后前 60 字；待办优先取第一条未完成项
 fn trash_preview(note: &Note) -> String {
     if note.kind == NoteKind::Vault {
-        // 随身笔记优先显示第一条的名字，名字空着就显示内容
-        if let Some(item) = note
+        return note
             .items
             .iter()
-            .find(|item| !item.label.trim().is_empty() || !item.value.trim().is_empty())
-        {
-            let text = if item.label.trim().is_empty() {
-                item.value.trim()
-            } else {
-                item.label.trim()
-            };
-            return text.chars().take(60).collect();
-        }
+            .map(|item| item.label.trim())
+            .find(|label| !label.is_empty())
+            .unwrap_or("随身笔记（已打码）")
+            .chars()
+            .take(60)
+            .collect();
     }
     if note.kind == NoteKind::Todo {
         if let Some(text) = note
@@ -1634,47 +1650,89 @@ pub fn next_repeat_at(from_ms: i64, repeat: &str) -> Option<i64> {
     }
 }
 
-/// 读数据：先 notes.json，失败再退回 notes.bak.json，最后用默认值
-fn load_data(notes_path: &Path, bak_path: &Path) -> (Vec<Note>, Settings, bool) {
-    let mut fresh = !notes_path.exists();
-    let mut parsed: Option<Snapshot> = None;
+fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
 
-    if notes_path.exists() {
-        match fs::read_to_string(notes_path) {
-            Ok(text) => match serde_json::from_str::<Snapshot>(&text) {
-                Ok(snapshot) => parsed = Some(snapshot),
-                Err(err) => {
-                    log_line(format!("数据文件损坏（{}）：{err}", notes_path.display()));
-                    // 把坏文件留一份，别直接覆盖掉用户数据
-                    let broken = notes_path
-                        .with_file_name(format!("notes.corrupt-{}.json", model::now_ms()));
-                    let _ = fs::rename(notes_path, broken);
-                    fresh = true;
-                }
-            },
-            Err(err) => log_line(format!(
-                "读取数据文件失败（{}）：{err}",
-                notes_path.display()
-            )),
+fn path_might_exist(path: &Path) -> bool {
+    !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+fn rolling_backups(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(dir.join("backups")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut backups = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if snapshot_stamp(&entry.file_name().to_string_lossy()).is_some() {
+            backups.push(entry.path());
         }
     }
+    Ok(backups)
+}
 
-    if parsed.is_none() && bak_path.exists() {
-        match fs::read_to_string(bak_path) {
-            Ok(text) => match serde_json::from_str::<Snapshot>(&text) {
-                Ok(snapshot) => {
-                    log_line("主数据不可用，已从每日备份恢复");
-                    parsed = Some(snapshot);
-                }
-                Err(err) => log_line(format!("备份文件也损坏了（{}）：{err}", bak_path.display())),
-            },
-            Err(err) => log_line(format!("读取备份文件失败（{}）：{err}", bak_path.display())),
-        }
-    }
-
-    let mut snapshot = parsed.unwrap_or_default();
+fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, serde_json::Error> {
+    let mut snapshot: Snapshot = serde_json::from_slice(bytes)?;
     sanitize(&mut snapshot);
-    (snapshot.notes, snapshot.settings, fresh)
+    Ok(snapshot)
+}
+
+/// 只有明确缺失且没有旧数据的目录才能创建空库。读取错误保持原件。
+fn load_data(notes_path: &Path, bak_path: &Path) -> Result<(Vec<Note>, Settings, bool), String> {
+    let dir = notes_path.parent().ok_or("便签目录无效。")?;
+    let primary =
+        read_optional(notes_path).map_err(|err| format!("无法读取主数据，原文件已保留：{err}"))?;
+    if let Some(bytes) = &primary {
+        if let Ok(snapshot) = decode_snapshot(bytes) {
+            return Ok((snapshot.notes, snapshot.settings, false));
+        }
+    }
+
+    let mut backups = rolling_backups(dir).map_err(|err| format!("无法检查滚动备份：{err}"))?;
+    if path_might_exist(bak_path) {
+        backups.push(bak_path.to_owned());
+    }
+    let had_backups = !backups.is_empty();
+    backups.sort_by_cached_key(|path| {
+        let committed_at = fs::metadata(path).and_then(|meta| meta.modified()).ok();
+        std::cmp::Reverse((committed_at, path.clone()))
+    });
+    for backup in backups {
+        let Ok(bytes) = fs::read(&backup) else {
+            continue;
+        };
+        let Ok(snapshot) = decode_snapshot(&bytes) else {
+            continue;
+        };
+        if let Some(original) = &primary {
+            let archive =
+                notes_path.with_file_name(format!("notes.corrupt-{}.json", model::new_id("copy")));
+            write_atomic(&archive, original)
+                .map_err(|err| format!("无法保全损坏的便签文件：{err}"))?;
+        }
+        write_atomic(notes_path, &bytes).map_err(|err| format!("无法恢复主数据：{err}"))?;
+        log_line(format!("已从 {} 恢复便签数据", backup.display()));
+        return Ok((snapshot.notes, snapshot.settings, false));
+    }
+    if primary.is_some()
+        || had_backups
+        || path_might_exist(&dir.join("trash.json"))
+        || path_might_exist(&recover_path(notes_path, "notes.json"))
+        || path_might_exist(&dir.join("notes.json.tmp"))
+    {
+        return Err(
+            "主数据和已提交的备份无法读取。文件已保留，可检查备份和 notes.recover.json 后重试。"
+                .into(),
+        );
+    }
+    Ok((Vec::new(), Settings::default(), true))
 }
 
 /// 清洗数据：补 id、修时间、拉回字号/尺寸，保证后端不会因为脏数据崩
@@ -1700,9 +1758,7 @@ fn sanitize(snapshot: &mut Snapshot) {
         if note.title.chars().count() > 200 {
             note.title = note.title.chars().take(200).collect();
         }
-        if note.color.trim().is_empty() {
-            note.color = "yellow".to_string();
-        }
+        note.color = model::normalize_note_color(&note.color);
         note.repeat = model::normalize_repeat(&note.repeat);
 
         for todo in note.todos.iter_mut() {
@@ -1731,9 +1787,7 @@ fn sanitize(snapshot: &mut Snapshot) {
 
     snapshot.settings.default_font_scale =
         model::clamp_font_scale(snapshot.settings.default_font_scale);
-    if snapshot.settings.default_color.trim().is_empty() {
-        snapshot.settings.default_color = "yellow".to_string();
-    }
+    snapshot.settings.default_color = model::normalize_note_color(&snapshot.settings.default_color);
     snapshot.settings.hotkey_new_note = snapshot.settings.hotkey_new_note.trim().to_string();
 }
 
@@ -1765,13 +1819,6 @@ fn apply_window_geometry(note: &mut Note, rect: WindowState, record_size: bool) 
 /// rename 失败（杀毒软件 / 索引服务短暂占用文件）时最多重试 3 次；
 /// 还不行就保留 .tmp 并另存一份 xxx.recover.json，**绝不退化成直接写主文件**——
 /// 那会先把好数据截断，一旦写入中途失败就把用户数据写没了。
-fn copy_measured(from: &Path, to: &Path) -> std::io::Result<u64> {
-    let probe = crate::size_probe::write_begin(to);
-    let result = fs::copy(from, to);
-    crate::size_probe::write_end(probe, result.is_ok());
-    result
-}
-
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let probe = crate::size_probe::write_begin(path);
     let result = write_atomic_unmeasured(path, data);
@@ -1831,6 +1878,57 @@ fn recover_path(path: &Path, file_name: &str) -> PathBuf {
 }
 
 /// 两版便签的「正文部分」是否完全相同（标题 + 正文 + 待办）
+fn merge_note_edit(current: &Note, edit: Note, base: Option<Note>) -> Result<Note, String> {
+    let conflict = || "便签已在别处修改。本次草稿未覆盖原件，请先保留草稿再重新打开。".to_string();
+    let mut saved = current.clone();
+    let has_base = base.is_some();
+    let base = match base {
+        Some(base) if base.id == current.id && base.created_at == current.created_at => base,
+        None if edit.updated_at == current.updated_at => current.clone(),
+        _ => return Err(conflict()),
+    };
+    if edit.kind != current.kind {
+        return Err("便签类型不能通过编辑改变。".into());
+    }
+    macro_rules! merge {
+        ($field:ident) => {
+            if edit.$field != base.$field {
+                if current.$field != base.$field && current.$field != edit.$field {
+                    return Err(conflict());
+                }
+                saved.$field = edit.$field;
+            }
+        };
+    }
+    if !same_note_content(&base, &edit) && current.locked {
+        return Err("便签已锁定，草稿尚未保存。".into());
+    }
+    if !current.locked {
+        merge!(title);
+        merge!(content);
+        merge!(todos);
+        merge!(items);
+    }
+    merge!(color);
+    merge!(font_scale);
+    merge!(reveal);
+    if has_base {
+        let old = (base.reminder_at, base.reminder_done, &base.repeat);
+        let new = (edit.reminder_at, edit.reminder_done, &edit.repeat);
+        let actual = (current.reminder_at, current.reminder_done, &current.repeat);
+        if new != old {
+            if actual != old && actual != new {
+                return Err(conflict());
+            }
+            saved.reminder_at = edit.reminder_at;
+            saved.reminder_done = edit.reminder_done;
+            saved.repeat = edit.repeat;
+        }
+    }
+    saved.updated_at = model::now_ms().max(current.updated_at.saturating_add(1));
+    Ok(saved)
+}
+
 fn same_note_content(first: &Note, second: &Note) -> bool {
     first.title == second.title
         && first.content == second.content
@@ -1894,6 +1992,205 @@ mod tests {
         }
     }
 
+    fn save_fixture(store: &Store, note: Note) -> Result<Note, String> {
+        if let Some(base) = store.note(&note.id) {
+            return store
+                .save_note_core(note, Some(base))
+                .map(|(saved, _)| saved);
+        }
+        let mut state = store.lock();
+        let mut next = state.clone();
+        next.notes.push(note.clone());
+        store.commit(&mut state, next)?;
+        Ok(note)
+    }
+
+    #[test]
+    fn 旧便签的改色与正文只更新各自字段而且删后不复活() {
+        let dir = temp_dir("merge-draft");
+        let store = test_store(&dir);
+        let base = Note::new(NoteKind::Memo, "yellow", 1.0, None);
+        store.lock().notes.push(base.clone());
+        let mut edited = base.clone();
+        edited.content = "刚写下的正文".into();
+        store
+            .save_note_core(edited.clone(), Some(base.clone()))
+            .unwrap();
+        store.lock().notes[0].reminder_at = Some(180_000);
+        let mut recolored = base.clone();
+        recolored.color = "mint".into();
+        let (merged, _) = store.save_note_core(recolored, Some(base.clone())).unwrap();
+        assert_eq!(merged.content, edited.content);
+        assert_eq!(merged.color, "mint");
+        assert_eq!(merged.reminder_at, Some(180_000));
+        edited.content = "旧编辑器另外写的字".into();
+        assert!(store
+            .save_note_core(edited.clone(), Some(base.clone()))
+            .is_err());
+        store.delete_note_inner(&base.id).unwrap();
+        assert!(store.save_note_core(edited, Some(base)).is_err());
+        assert!(store.all_notes().is_empty());
+    }
+
+    #[test]
+    fn 本机恢复先归档且写入失败不能由下次刷盘提交() {
+        let dir = temp_dir("restore-atomic");
+        let store = test_store(&dir);
+        let mut old = Note::new(NoteKind::Memo, "yellow", 1.0, None);
+        old.content = "备份里的旧内容".into();
+        let mut live = old.clone();
+        live.content = "当前内容".into();
+        store.lock().notes.push(live.clone());
+        let backup = Snapshot {
+            notes: vec![old.clone()],
+            ..Snapshot::default()
+        };
+        fs::write(&store.bak_path, serde_json::to_vec(&backup).unwrap()).unwrap();
+        fs::create_dir(&store.notes_path).unwrap();
+        assert!(store.restore_from_backup_inner().is_err());
+        assert_eq!(store.note(&old.id).unwrap().content, live.content);
+        fs::remove_dir(&store.notes_path).unwrap();
+        store.flush().unwrap();
+        assert!(!store.notes_path.exists());
+        assert_eq!(store.restore_from_backup_inner().unwrap(), 1);
+        assert_eq!(store.note(&old.id).unwrap().content, old.content);
+        let archives = fs::read_dir(dir.join("backups")).unwrap();
+        assert!(archives.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("notes-before-restore-")
+                && decode_snapshot(&fs::read(entry.path()).unwrap())
+                    .unwrap()
+                    .notes[0]
+                    .content
+                    == live.content
+        }));
+    }
+
+    #[test]
+    fn 不可读主文件禁止降级且优先恢复较新的滚动快照() {
+        let dir = temp_dir("startup-read");
+        let store = test_store(&dir);
+        fs::create_dir(&store.notes_path).unwrap();
+        let old = Note::new(NoteKind::Memo, "yellow", 1.0, None);
+        let mut new = old.clone();
+        new.content = "近期快照".into();
+        fs::write(
+            &store.bak_path,
+            serde_json::to_vec(&Snapshot {
+                notes: vec![old],
+                ..Snapshot::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(load_data(&store.notes_path, &store.bak_path).is_err());
+        fs::remove_dir(&store.notes_path).unwrap();
+        fs::write(&store.notes_path, b"{}").unwrap();
+        let backups = dir.join("backups");
+        fs::create_dir(&backups).unwrap();
+        let recent = backups.join("notes-9999.json");
+        fs::write(
+            &recent,
+            serde_json::to_vec(&Snapshot {
+                notes: vec![new.clone()],
+                ..Snapshot::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&recent)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
+            .unwrap();
+        let (notes, _, fresh) = load_data(&store.notes_path, &store.bak_path).unwrap();
+        assert!(!fresh);
+        assert_eq!(notes[0].content, new.content);
+        assert!(fs::read_dir(&dir).unwrap().flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("notes.corrupt-")
+                && fs::read(entry.path()).unwrap() == b"{}"
+        }));
+    }
+
+    #[test]
+    fn 清空回收站失败仍保留条目且成功也不会删掉备份照片() {
+        let dir = temp_dir("keep-photos");
+        let store = test_store(&dir);
+        let mut note = Note::new(NoteKind::Memo, "yellow", 1.0, None);
+        let images = dir.join("images");
+        fs::create_dir(&images).unwrap();
+        let picture = images.join("img_0123456789abcdef.png");
+        fs::write(&picture, b"example").unwrap();
+        note.content = "![](xmimg:img_0123456789abcdef.png)".into();
+        fs::write(
+            &store.bak_path,
+            serde_json::to_vec(&Snapshot {
+                notes: vec![note.clone()],
+                ..Snapshot::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        store.lock_trash().push(TrashEntry {
+            note,
+            deleted_at: model::now_ms(),
+        });
+        fs::create_dir(&store.trash_path).unwrap();
+        assert!(store.empty_trash().is_err());
+        assert_eq!(store.list_trash().len(), 1);
+        fs::remove_dir(&store.trash_path).unwrap();
+        assert_eq!(store.empty_trash().unwrap(), 1);
+        assert_eq!(fs::read(picture).unwrap(), b"example");
+    }
+
+    #[test]
+    fn 随身笔记回收站只显示条目名且忽略旧的正文() {
+        let dir = temp_dir("private-trash");
+        let store = test_store(&dir);
+        let mut note = Note::new(NoteKind::Vault, "pink", 1.0, None);
+        note.content = "测试旧正文".into();
+        note.items.push(VaultItem {
+            id: "row".into(),
+            label: "".into(),
+            value: "private-value".into(),
+            note: "".into(),
+        });
+        store.lock_trash().push(TrashEntry {
+            note,
+            deleted_at: model::now_ms(),
+        });
+        let row = store.list_trash().remove(0);
+        assert_eq!(row.title, "随身笔记");
+        assert_eq!(row.preview, "随身笔记（已打码）");
+    }
+
+    #[test]
+    fn 读盘和保存都归一便签颜色() {
+        let dir = temp_dir("validated-color");
+        let store = test_store(&dir);
+        let mut note = Note::new(NoteKind::Memo, "rose", 1.0, None);
+        note.color = "自定义颜色".into();
+        let raw = serde_json::to_vec(&Snapshot {
+            notes: vec![note.clone()],
+            ..Snapshot::default()
+        })
+        .unwrap();
+        let base = decode_snapshot(&raw).unwrap().notes.remove(0);
+        assert_eq!(base.color, "yellow");
+        store.lock().notes.push(base.clone());
+        note.color = " MINT ".into();
+        assert_eq!(
+            store.save_note_core(note, Some(base)).unwrap().0.color,
+            "mint"
+        );
+    }
+
     #[test]
     fn 单条打开成功清除隐藏且重启恢复仅该便签() {
         let dir = temp_dir("reopen-hidden");
@@ -1926,7 +2223,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![&note.id]
         );
-        let (notes, _, fresh) = load_data(&store.notes_path, &store.bak_path);
+        let (notes, _, fresh) = load_data(&store.notes_path, &store.bak_path).unwrap();
         assert!(!fresh);
         assert!(
             !notes
@@ -1995,7 +2292,7 @@ mod tests {
             state.notes.push(note.clone());
             store.persist_then_clean(&mut state).expect("写入测试数据");
         }
-        let (notes, settings, fresh) = load_data(&store.notes_path, &store.bak_path);
+        let (notes, settings, fresh) = load_data(&store.notes_path, &store.bak_path).unwrap();
         assert!(!fresh);
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].content, note.content);
@@ -2097,7 +2394,7 @@ mod tests {
         note.collapsed = true;
         store.lock().notes.push(note);
 
-        let saved = store.save_note_core(stale).expect("正文保存成功");
+        let saved = save_fixture(&store, stale).expect("正文保存成功");
         assert_eq!(saved.content, "动画期间修改的正文");
         assert_eq!((saved.x, saved.y), (Some(120.0), Some(240.0)));
         assert_eq!((saved.width, saved.height), (Some(400.0), Some(500.0)));
@@ -2162,7 +2459,7 @@ mod tests {
         assert_eq!(list[0].preview, "第一行 内容 第二行");
         assert_eq!(list[0].kind, NoteKind::Memo);
         // 重启后回收站还在（trash.json 能读回）
-        assert_eq!(load_trash(&store.trash_path).len(), 1);
+        assert_eq!(load_trash(&store.trash_path).unwrap().len(), 1);
 
         // 恢复：回到便签列表，回收站清空
         let restored = store.restore_note_inner(&note.id).expect("恢复便签");
@@ -2171,7 +2468,7 @@ mod tests {
         assert!(!restored.pinned, "恢复后不置顶");
         assert!(store.list_trash().is_empty(), "恢复后回收站应为空");
         assert_eq!(store.lock().notes.len(), 1, "恢复后便签列表应有 1 条");
-        let (notes, _, _) = load_data(&store.notes_path, &store.bak_path);
+        let (notes, _, _) = load_data(&store.notes_path, &store.bak_path).unwrap();
         assert_eq!(notes.len(), 1);
         // 同一条不能恢复两次
         assert!(store.restore_note_inner(&note.id).is_err());
@@ -2242,7 +2539,7 @@ mod tests {
         // 每日备份应该生成
         assert!(dir.join("notes.bak.json").exists());
 
-        let (notes, settings, fresh) = load_data(&store.notes_path, &store.bak_path);
+        let (notes, settings, fresh) = load_data(&store.notes_path, &store.bak_path).unwrap();
         assert!(!fresh);
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].title, "买牛奶");
@@ -2267,7 +2564,7 @@ mod tests {
         // 把主文件弄坏
         fs::write(&store.notes_path, b"{ this is not json").expect("写坏文件");
 
-        let (notes, _, _) = load_data(&store.notes_path, &store.bak_path);
+        let (notes, _, _) = load_data(&store.notes_path, &store.bak_path).unwrap();
         assert_eq!(notes.len(), 1, "应该从 notes.bak.json 恢复出 1 条便签");
         // 坏文件被改名保留，不会直接丢掉
         let corrupt_count = fs::read_dir(&dir)
@@ -2355,7 +2652,7 @@ mod tests {
         note.content = "第一版内容".to_string();
 
         // 第一次保存：没有旧状态，不产生历史
-        store.save_note_core(note.clone()).expect("第一次保存");
+        save_fixture(&store, note.clone()).expect("第一次保存");
         assert!(
             store
                 .list_note_versions(&note.id)
@@ -2366,7 +2663,7 @@ mod tests {
 
         // 内容变了：旧状态进历史
         note.content = "第二版内容".to_string();
-        store.save_note_core(note.clone()).expect("第二次保存");
+        save_fixture(&store, note.clone()).expect("第二次保存");
         let list = store.list_note_versions(&note.id).expect("读历史");
         assert_eq!(list.len(), 1, "内容变化应记录 1 条历史");
         assert_eq!(list[0].title, "标题");
@@ -2380,7 +2677,7 @@ mod tests {
         );
 
         // 内容没变再保存：不增加
-        store.save_note_core(note.clone()).expect("重复保存");
+        save_fixture(&store, note.clone()).expect("重复保存");
         assert_eq!(
             store.list_note_versions(&note.id).expect("读历史").len(),
             1,
@@ -2395,10 +2692,10 @@ mod tests {
         let store = test_store(&dir);
         let mut note = Note::new(NoteKind::Memo, "yellow", 1.0, None);
         note.content = "第 0 版".to_string();
-        store.save_note_core(note.clone()).expect("初版保存");
+        save_fixture(&store, note.clone()).expect("初版保存");
         for index in 1..=70 {
             note.content = format!("第 {index} 版");
-            store.save_note_core(note.clone()).expect("连续保存");
+            save_fixture(&store, note.clone()).expect("连续保存");
         }
         let list = store.list_note_versions(&note.id).expect("读历史");
         assert_eq!(list.len(), 60, "最多保留 60 版");
@@ -2417,10 +2714,10 @@ mod tests {
         let mut note = Note::new(NoteKind::Memo, "yellow", 1.0, None);
         note.title = "标题".to_string();
         note.content = "旧内容".to_string();
-        store.save_note_core(note.clone()).expect("旧版本保存");
+        save_fixture(&store, note.clone()).expect("旧版本保存");
 
         note.content = "新内容".to_string();
-        store.save_note_core(note.clone()).expect("新版本保存");
+        save_fixture(&store, note.clone()).expect("新版本保存");
         let list = store.list_note_versions(&note.id).expect("读历史");
         assert_eq!(list.len(), 1);
 
@@ -2431,7 +2728,7 @@ mod tests {
         assert_eq!(restored.title, "标题");
         // 内存 + 磁盘都应该是旧内容
         assert_eq!(store.note(&note.id).expect("便签还在").content, "旧内容");
-        let (notes, _, _) = load_data(&store.notes_path, &store.bak_path);
+        let (notes, _, _) = load_data(&store.notes_path, &store.bak_path).unwrap();
         assert_eq!(notes[0].content, "旧内容", "恢复后要落盘");
         // 找不到的时间戳要报错
         assert!(store.restore_version_inner(&note.id, -1).is_err());
@@ -2452,7 +2749,7 @@ mod tests {
             due_at: None,
             order: 0.0,
         }];
-        store.save_note_core(note.clone()).expect("第一版保存");
+        save_fixture(&store, note.clone()).expect("第一版保存");
 
         note.title = "标题二".to_string();
         note.content = "第二版正文".to_string();
@@ -2463,7 +2760,7 @@ mod tests {
             due_at: Some(1),
             order: 1.0,
         }];
-        store.save_note_core(note.clone()).expect("第二版保存");
+        save_fixture(&store, note.clone()).expect("第二版保存");
 
         let list = store.list_note_versions(&note.id).expect("读历史");
         assert_eq!(list.len(), 1, "第二次保存会把第一版记进历史");
@@ -2505,7 +2802,7 @@ mod tests {
             },
         ];
         note.reveal = true;
-        store.save_note_core(note.clone()).expect("保存随身笔记");
+        save_fixture(&store, note.clone()).expect("保存随身笔记");
 
         // 内存读回
         let read = store.note(&note.id).expect("便签还在");
@@ -2517,7 +2814,7 @@ mod tests {
         assert!(read.reveal, "明文开关要跟着存下来");
 
         // 磁盘读回：JSON 里也得有 items / reveal
-        let (notes, _, _) = load_data(&store.notes_path, &store.bak_path);
+        let (notes, _, _) = load_data(&store.notes_path, &store.bak_path).unwrap();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].items.len(), 2);
         assert_eq!(notes[0].items[1].label, "家里地址");
@@ -2526,11 +2823,11 @@ mod tests {
         // 前端清空条目 + 关掉明文：要真的落库，不能被合并保护挡回来
         note.items.clear();
         note.reveal = false;
-        store.save_note_core(note.clone()).expect("清空后再保存");
+        save_fixture(&store, note.clone()).expect("清空后再保存");
         let current = store.note(&note.id).expect("便签还在");
         assert!(current.items.is_empty(), "清空 items 要生效");
         assert!(!current.reveal, "关掉明文要生效");
-        let (notes, _, _) = load_data(&store.notes_path, &store.bak_path);
+        let (notes, _, _) = load_data(&store.notes_path, &store.bak_path).unwrap();
         assert!(notes[0].items.is_empty(), "清空 items 要写进磁盘");
         assert!(!notes[0].reveal, "关掉明文要写进磁盘");
         fs::remove_dir_all(&dir).ok();
@@ -2548,7 +2845,7 @@ mod tests {
             value: "旧内容".to_string(),
             note: "旧备注".to_string(),
         }];
-        store.save_note_core(note.clone()).expect("第一版保存");
+        save_fixture(&store, note.clone()).expect("第一版保存");
 
         note.items = vec![VaultItem {
             id: "v1".to_string(),
@@ -2556,7 +2853,7 @@ mod tests {
             value: "新内容".to_string(),
             note: String::new(),
         }];
-        store.save_note_core(note.clone()).expect("第二版保存");
+        save_fixture(&store, note.clone()).expect("第二版保存");
 
         let list = store.list_note_versions(&note.id).expect("读历史");
         assert_eq!(list.len(), 1, "改条目也要记一版历史");
@@ -2579,7 +2876,7 @@ mod tests {
         assert_eq!(restored.items[0].value, "旧内容");
         let current = store.note(&note.id).expect("便签还在");
         assert_eq!(current.items[0].value, "旧内容", "恢复后内存是旧条目");
-        let (notes, _, _) = load_data(&store.notes_path, &store.bak_path);
+        let (notes, _, _) = load_data(&store.notes_path, &store.bak_path).unwrap();
         assert_eq!(notes[0].items[0].label, "旧名字", "恢复后要落盘");
         fs::remove_dir_all(&dir).ok();
     }

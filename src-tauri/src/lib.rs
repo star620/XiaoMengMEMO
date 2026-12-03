@@ -5,6 +5,7 @@
 mod calendar;
 mod calendar_reminder;
 pub mod commands;
+mod drafts;
 mod drag;
 pub mod hotkey;
 pub mod images;
@@ -259,7 +260,20 @@ pub fn run() {
 
             // 数据仓库：读盘 → 首次运行写默认数据
             boot_log("setup: opening store");
-            let store = Store::open();
+            let store = match Store::open() {
+                Ok(store) => store,
+                Err(error) => {
+                    boot_log(&format!("无法启动便签仓库：{error}"));
+                    std::thread::spawn(move || {
+                        native_message_box(
+                            "小梦备忘录 · 数据无法读取",
+                            &format!("{error}\n\n数据目录：{}", store::data_dir().display()),
+                        );
+                        handle.exit(1);
+                    });
+                    return Ok(());
+                }
+            };
             let settings = store.settings();
             let notes = store.restore_notes();
             boot_log(&format!(
@@ -268,6 +282,7 @@ pub fn run() {
                 settings.first_run_done
             ));
             app.manage(store);
+            app.manage(drafts::Drafts::default());
             app.manage(schedule_store::ScheduleStore::from_appdata());
             app.manage(windows::CalendarWindowState::default());
 
@@ -404,10 +419,15 @@ pub fn run() {
                         if let Some(store) = app.try_state::<Store>() {
                             windows::capture_geometry(window, &store);
                         }
-                        if let Some(id) = windows::note_id_from_label(&label) {
-                            if let Err(err) = windows::hide_note_window(app, id) {
-                                log_line(format!("隐藏便签失败：{err}"));
-                            }
+                        if let (Some(_), Some(id)) = (app.try_state::<drafts::Drafts>(), windows::note_id_from_label(&label)) {
+                            let app = app.clone();
+                            let id = id.to_owned();
+                            std::thread::spawn(move || {
+                                if let Err(err) = commands::close_saved_note(&app, &id) {
+                                    log_line(format!("隐藏便签失败：{err}"));
+                                    hotkey::show_failure(&app, &err);
+                                }
+                            });
                         }
                     } else if label == windows::PANEL_LABEL {
                         // 管理面板常驻任务栏：关闭只最小化，不隐藏不销毁（页面原地保留，
@@ -435,6 +455,7 @@ pub fn run() {
             commands::get_snapshot,
             commands::save_image,
             commands::save_note,
+            commands::acknowledge_draft_flush,
             commands::delete_note,
             commands::list_trash,
             commands::restore_note,

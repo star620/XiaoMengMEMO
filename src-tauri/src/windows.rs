@@ -956,11 +956,15 @@ pub fn capture_geometry(window: &Window, store: &Store) {
 
 /// 隐藏便签窗口（关闭按钮走这里：不退出、不删数据）
 pub fn hide_note_window(app: &AppHandle, id: &str) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window(&note_label(id)) {
-        let _ = window.hide();
-    }
+    let window = app.get_webview_window(&note_label(id));
     let store = app.state::<Store>();
-    store.set_hidden(app, &[id.to_string()], true)
+    store.set_hidden(app, &[id.to_string()], true)?;
+    if let Some(window) = window {
+        window
+            .hide()
+            .map_err(|error| format!("隐藏便签失败：{error}"))?;
+    }
+    Ok(())
 }
 
 /// 彻底销毁便签窗口（删除便签时用）
@@ -992,21 +996,20 @@ pub fn show_all_notes(app: &AppHandle) {
 }
 
 /// 托盘「隐藏全部便签」
-pub fn hide_all_notes(app: &AppHandle) {
+pub fn hide_all_notes(app: &AppHandle) -> Result<(), String> {
     let store = app.state::<Store>();
     let notes = store.all_notes();
     if notes.is_empty() {
-        return;
+        return Ok(());
     }
+    let ids: Vec<String> = notes.iter().map(|note| note.id.clone()).collect();
+    store.set_hidden(app, &ids, true)?;
     for note in notes.iter() {
         if let Some(window) = app.get_webview_window(&note_label(&note.id)) {
             let _ = window.hide();
         }
     }
-    let ids: Vec<String> = notes.iter().map(|note| note.id.clone()).collect();
-    if let Err(err) = store.set_hidden(app, &ids, true) {
-        log_line(format!("隐藏全部便签失败：{err}"));
-    }
+    Ok(())
 }
 
 /// 面板 / 设置窗口的统一创建逻辑（不显示、不聚焦，交给调用方处理）。

@@ -333,12 +333,28 @@ impl ScheduleStore {
     pub fn delete_event(
         &self,
         request: DeleteCalendarItemRequest,
+        expected_event: Option<&CalendarEvent>,
     ) -> Result<Commit<Mutation<bool>>, CalendarError> {
         self.edit(
             request.expected_revision,
             ChangeReason::EventDeleted,
             |file| {
                 validate_id(&request.id, "id")?;
+                if let Some(expected) = expected_event {
+                    let current = file.events.iter().find(|event| event.id == request.id);
+                    if current != Some(expected) {
+                        return Err(CalendarError::new(
+                            ErrorCode::Conflict,
+                            "源日历便签已修改，原件已保留。",
+                        ));
+                    }
+                    // 移动会把日历字段转换为普通便签，单独保留完整日历原件。
+                    let archive = self
+                        .directory()?
+                        .join("backups")
+                        .join(timestamped_name("schedule-before-move-"));
+                    backup(&archive, &encode(file)?)?;
+                }
                 let before = file.events.len();
                 file.events.retain(|event| event.id != request.id);
                 Ok((file.events.len() != before, vec![request.id]))
@@ -822,10 +838,13 @@ mod tests {
         input.note = "保留备注".into();
         let original = save_event(&store, 0, input).value.value;
         let deleted = store
-            .delete_event(DeleteCalendarItemRequest {
-                expected_revision: 1,
-                id: original.id.clone(),
-            })
+            .delete_event(
+                DeleteCalendarItemRequest {
+                    expected_revision: 1,
+                    id: original.id.clone(),
+                },
+                None,
+            )
             .unwrap();
         assert!(deleted.value.value);
         assert!(temp.store().snapshot().unwrap().events.is_empty());
@@ -857,26 +876,63 @@ mod tests {
     }
 
     #[test]
+    fn 移动删除不会用最新修订号删除已经改过的便签() {
+        let dir = TempSchedule::new();
+        let store = dir.store();
+        let original = save_event(&store, 0, event("拖动开始", None)).value.value;
+        let mut edited = event("另处已编辑", None);
+        edited.id = Some(original.id.clone());
+        let result = save_event(&store, 1, edited).value;
+        let error = store
+            .delete_event(
+                DeleteCalendarItemRequest {
+                    id: original.id.clone(),
+                    expected_revision: result.revision,
+                },
+                Some(&original),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(store.snapshot().unwrap().events[0].title, "另处已编辑");
+        let removed = store
+            .delete_event(
+                DeleteCalendarItemRequest {
+                    id: original.id,
+                    expected_revision: result.revision,
+                },
+                Some(&result.value),
+            )
+            .unwrap();
+        assert!(removed.value.value);
+    }
+
+    #[test]
     fn stale_revision_and_noop_do_not_write_or_produce_data_changes() {
         let temp = TempSchedule::new();
         let store = temp.store();
         let created = save_event(&store, 0, event("实际写入", None));
         let before = fs::read(temp.path(PRIMARY)).unwrap();
         let stale = store
-            .delete_event(DeleteCalendarItemRequest {
-                expected_revision: 0,
-                id: created.value.value.id,
-            })
+            .delete_event(
+                DeleteCalendarItemRequest {
+                    expected_revision: 0,
+                    id: created.value.value.id,
+                },
+                None,
+            )
             .unwrap_err();
         assert_eq!(
             (stale.code, stale.current_revision),
             (ErrorCode::Conflict, Some(1))
         );
         let missing = store
-            .delete_event(DeleteCalendarItemRequest {
-                expected_revision: 1,
-                id: "missing".into(),
-            })
+            .delete_event(
+                DeleteCalendarItemRequest {
+                    expected_revision: 1,
+                    id: "missing".into(),
+                },
+                None,
+            )
             .unwrap();
         assert!(!missing.value.value);
         assert!(!missing.value.changed);
