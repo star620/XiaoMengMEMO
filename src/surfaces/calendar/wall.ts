@@ -26,7 +26,8 @@ import {
 } from "../../shared/calendar";
 import { normalizeNoteColor } from "../../shared/colors";
 import { escapeHtml, placePop } from "../../shared/dom";
-import { finishNoteDrag, installNoteDrag } from "../../shared/drag";
+import { currentWindowLabel, finishNoteDrag, setDragData } from "../../shared/drag";
+import type { DragItem } from "../../shared/drag";
 import { mapEvent, toCalendarEventWire } from "../../shared/calendar-api";
 import type { CalendarViewContext } from "./types";
 import "../../styles/calendar-wall.css";
@@ -126,7 +127,7 @@ function noteStickerHtml(event: CalendarEvent, dateYmd: string): string {
     escapeHtml(event.id) +
     '"' +
     (secondLine ? ' data-has-note="1"' : "") +
-    ' tabindex="0" role="button" ' +
+    ' draggable="' + (localMovedDate.has(event.id) ? "false" : "true") + '" tabindex="0" role="button" ' +
     'aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu" title="' +
     escapeHtml(label) +
     '" aria-label="' +
@@ -166,7 +167,12 @@ export function mountCalendarWall(root: HTMLElement, ctx: CalendarViewContext): 
   let trayExpanded = false;
   /** 正在拖的便签 id；空串 = 没有拖拽。 */
   let dragId = "";
-  /** 拖拽的完整内容，松手后交给落点解析 */
+  /** 拖拽的完整内容，松手后交给落点解析。 */
+  let dragItem: DragItem | null = null;
+  /** 这次 dragend 是便签墙自己接手的 drop，不用再问光标位置。 */
+  let internalDrop = false;
+  /** 拖动中按了 Esc，dragend 不再落库。 */
+  let dragCancelled = false;
   /** 当前高亮的落点列。 */
   let dropCol: HTMLElement | null = null;
   /** 刚结束拖拽的时刻，用来吞掉拖放后紧跟的 click（否则松手会顺手打开便签）。 */
@@ -273,8 +279,8 @@ export function mountCalendarWall(root: HTMLElement, ctx: CalendarViewContext): 
       normalizeNoteColor(event.color) +
       '" data-date="' +
       escapeHtml(dateYmd) +
-      '\"' +
-      '" aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu" title="' +
+      '" draggable="' + (localMovedDate.has(event.id) ? "false" : "true") + '"' +
+      ' aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu" title="' +
       escapeHtml(title + " · " + noteWhen(dateYmd, event)) +
       '">' +
       '<span class="xm-wall__tray-date">' +
@@ -527,63 +533,112 @@ export function mountCalendarWall(root: HTMLElement, ctx: CalendarViewContext): 
     }
   });
 
-  function dayAt(event: PointerEvent): HTMLElement | null {
-    const cell = document.elementFromPoint(event.clientX, event.clientY)
-      ?.closest<HTMLElement>(".xm-wall__col[data-date]");
-    return cell && wall.contains(cell) ? cell : null;
-  }
+  // ---------- 原生 HTML5 拖拽：系统拖影能跟出窗口，drop 落在别处由 dragend 解析 ----------
+  wall.addEventListener("dragstart", (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const source = target.closest<HTMLElement>(EVENT_CARD);
+    if (!source) return;
+    if (!menu.hidden || localMovedDate.size > 0 || event.button !== 0) {
+      event.preventDefault();
+      return;
+    }
+    const id = source.dataset.id ?? "";
+    const note = ctx.data.events.find((item) => item.id === id);
+    if (!id || !note) {
+      event.preventDefault();
+      return;
+    }
+    dragId = id;
+    dragCancelled = false;
+    source.classList.add("is-dragging");
+    wall.classList.add("is-dragging");
+    const item: DragItem = {
+      kind: "event", id: note.id, title: note.title, text: note.note, color: note.color,
+      date: note.date, done: note.done, source: "", event: toCalendarEventWire(note),
+    };
+    dragItem = item;
+    void currentWindowLabel().then((label) => { item.source = label; });
+    setDragData(event, item);
+  });
 
-  const disposeDrag = installNoteDrag(wall, {
-    start(event) {
-      if (!menu.hidden || localMovedDate.size > 0) return null;
-      const element = event.target instanceof Element ? event.target.closest<HTMLElement>(EVENT_CARD) : null;
-      const note = ctx.data.events.find((item) => item.id === element?.dataset.id);
-      return element && note ? { element, item: {
-        kind: "event", id: note.id, title: note.title, text: note.note, color: note.color,
-        date: note.date, done: note.done, source: "", event: toCalendarEventWire(note),
-      } } : null;
-    },
-    move(source, event) {
-      dragId = source.item.id;
-      wall.classList.add("is-dragging");
-      const column = dayAt(event);
-      if (dropCol !== column) {
-        if (dropCol) delete dropCol.dataset.drop;
-        dropCol = column;
-        if (dropCol) dropCol.dataset.drop = "1";
-      }
-    },
-    end: cleanupDrag,
-    drop({ item }, event) {
-      const date = dayAt(event)?.dataset.date;
-      void finishNoteDrag(item, event).then(async (result) => {
-        if (result.sourceHit && date) {
-          const note = ctx.data.events.find((entry) => entry.id === item.id);
-          if (!note || eventDate(note) === date) return;
-          localMovedDate.set(note.id, date);
-          if (wall.isConnected) render(false, { id: note.id, date });
-          try {
-            await ctx.onMoveEvent(note.id, date);
-          } finally {
-            localMovedDate.delete(note.id);
-            root.querySelector(".xm-wall")?.dispatchEvent(new Event("xm-wall-drop-settled"));
-          }
-        } else if (result.destination === "desktop" && item.event) {
+  wall.addEventListener("dragover", (event) => {
+    if (!dragId) return;
+    const target = event.target;
+    const column = target instanceof Element ? target.closest<HTMLElement>(".xm-wall__col[data-date]") : null;
+    if (dropCol !== column) {
+      if (dropCol) delete dropCol.dataset.drop;
+      dropCol = column;
+      if (dropCol) dropCol.dataset.drop = "1";
+    }
+    if (!column) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+  });
+
+  wall.addEventListener("dragleave", (event) => {
+    if (!dragId) return;
+    const related = event.relatedTarget;
+    if (related instanceof Node && wall.contains(related)) return;
+    if (dropCol) delete dropCol.dataset.drop;
+    dropCol = null;
+  });
+
+  wall.addEventListener("drop", (event) => {
+    if (!dragId) return;
+    const target = event.target;
+    const column = target instanceof Element ? target.closest<HTMLElement>(".xm-wall__col[data-date]") : null;
+    const id = dragId;
+    const date = column?.dataset.date ?? "";
+    event.preventDefault();
+    internalDrop = true;
+    cleanupDrag();
+    const note = ctx.data.events.find((item) => item.id === id);
+    if (!column || !note || !date || eventDate(note) === date) return;
+    localMovedDate.set(note.id, date);
+    if (wall.isConnected) render(false, { id: note.id, date });
+    void ctx.onMoveEvent(note.id, date)
+      .catch((error) => console.warn("移动日历便签失败", error))
+      .finally(() => {
+        localMovedDate.delete(note.id);
+        root.querySelector(".xm-wall")?.dispatchEvent(new Event("xm-wall-drop-settled"));
+      });
+  });
+
+  wall.addEventListener("dragend", () => {
+    const item = dragItem;
+    const handled = internalDrop || dragCancelled;
+    dragItem = null;
+    internalDrop = false;
+    dragCancelled = false;
+    cleanupDrag();
+    if (!item || handled) return;
+    void (async () => {
+      if (!item.source) item.source = await currentWindowLabel();
+      try {
+        const result = await finishNoteDrag(item);
+        if (result.target) return;
+        if (result.destination === "desktop" && item.event) {
           await ctx.onCopyEventToDesktop(
             item.id,
             { x: Math.max(0, result.screenX - 160), y: Math.max(0, result.screenY - 28) },
             mapEvent(item.event),
           );
         }
-      }).catch((error) => console.warn("移动日历便签失败", error));
-    },
+      } catch (error) {
+        console.warn("移动日历便签失败", error);
+      }
+    })();
   });
+
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && dragId) dragCancelled = true;
+  }, true);
 
   wall.addEventListener("xm-wall-drop-settled", () => render());
 
   render();
   return () => {
-    disposeDrag();
     closeMenu();
   };
 }

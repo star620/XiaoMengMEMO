@@ -6,7 +6,8 @@ use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use crate::schedule_model::CalendarEvent;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClassNameW, GetShellWindow, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
+    GetAncestor, GetClassNameW, GetCursorPos, GetShellWindow, GetWindowThreadProcessId,
+    WindowFromPoint, GA_ROOT,
 };
 
 /// 被拖动的对象。前三个字段足以让目标窗口决定「复制成什么」。
@@ -139,16 +140,11 @@ pub fn finish_note_drag(
         client_x: 0.0,
         client_y: 0.0,
     };
-    let Some(release) = release else {
-        return Ok(result);
-    };
-    if !release.x.is_finite()
-        || !release.y.is_finite()
-        || !matches!(
-            (window.label(), item.kind.as_str()),
-            (crate::windows::PANEL_LABEL, "note") | (crate::windows::CALENDAR_LABEL, "event")
-        ) && !(crate::windows::note_id_from_label(window.label()) == Some(item.id.as_str())
-            && item.kind == "sticky")
+    if !matches!(
+        (window.label(), item.kind.as_str()),
+        (crate::windows::PANEL_LABEL, "note") | (crate::windows::CALENDAR_LABEL, "event")
+    ) && !(crate::windows::note_id_from_label(window.label()) == Some(item.id.as_str())
+        && item.kind == "sticky")
     {
         return Ok(result);
     }
@@ -162,8 +158,20 @@ pub fn finish_note_drag(
     let origin_scale = window
         .scale_factor()
         .map_err(|err| format!("读窗口缩放失败：{err}"))?;
-    let physical_x = f64::from(origin.x) + release.x * origin_scale;
-    let physical_y = f64::from(origin.y) + release.y * origin_scale;
+    // 原生 HTML5 拖拽在窗口外松手时拿不到 PointerEvent，用系统光标兜底。
+    let (physical_x, physical_y) = match release {
+        Some(release) if release.x.is_finite() && release.y.is_finite() => (
+            f64::from(origin.x) + release.x * origin_scale,
+            f64::from(origin.y) + release.y * origin_scale,
+        ),
+        _ => {
+            let mut cursor = POINT::default();
+            if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+                return Ok(result);
+            }
+            (f64::from(cursor.x), f64::from(cursor.y))
+        }
+    };
     let point = POINT {
         x: physical_x.round() as i32,
         y: physical_y.round() as i32,

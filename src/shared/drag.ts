@@ -114,6 +114,31 @@ export function installNoteDrag(container: HTMLElement, options: NoteDragOptions
   };
 }
 
+let cachedWindowLabel: string | null = null;
+
+/** 当前窗口 label；非 Tauri 返回空串。 */
+export async function currentWindowLabel(): Promise<string> {
+  if (cachedWindowLabel !== null) return cachedWindowLabel;
+  if (!isTauri()) return "";
+  try {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    cachedWindowLabel = getCurrentWindow().label;
+  } catch {
+    cachedWindowLabel = "";
+  }
+  return cachedWindowLabel;
+}
+
+/** 原生 HTML5 拖拽写入负载；setDragImage 用系统拖影，能跟出窗口。 */
+export function setDragData(event: DragEvent, item: DragItem, image?: HTMLElement): void {
+  const data = event.dataTransfer;
+  if (!data) return;
+  data.effectAllowed = "copyMove";
+  data.setData("application/x-xiaomeng-note", JSON.stringify(item));
+  data.setData("text/plain", item.title || item.text || "");
+  if (image) data.setDragImage(image, 18, 16);
+}
+
 function miniDragImage(item: DragItem): HTMLElement {
   const ghost = document.createElement("div");
   ghost.className = "xm-drag-ghost";
@@ -125,13 +150,19 @@ function miniDragImage(item: DragItem): HTMLElement {
   return ghost;
 }
 
-export function finishNoteDrag(item: DragItem, event: PointerEvent): Promise<DragResult> {
-  const release = { x: event.clientX, y: event.clientY };
+/** event 省略时由 Rust 读系统光标；原生 HTML5 拖拽在窗口外松手拿不到指针事件。 */
+export function finishNoteDrag(
+  item: DragItem,
+  event?: { clientX: number; clientY: number; screenX?: number; screenY?: number },
+): Promise<DragResult> {
   if (!isTauri()) {
     return Promise.resolve({
       target: null, destination: "invalid", sourceHit: true,
-      screenX: event.screenX, screenY: event.screenY, clientX: release.x, clientY: release.y,
+      screenX: event?.screenX ?? 0, screenY: event?.screenY ?? 0,
+      clientX: event?.clientX ?? 0, clientY: event?.clientY ?? 0,
     });
   }
-  return invoke<DragResult>("finish_note_drag", { item, release });
+  return event
+    ? invoke<DragResult>("finish_note_drag", { item, release: { x: event.clientX, y: event.clientY } })
+    : invoke<DragResult>("finish_note_drag", { item });
 }
