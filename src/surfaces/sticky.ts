@@ -16,7 +16,8 @@ import { icons } from "../shared/icons";
 import { isTauri } from "../shared/env";
 import { onAppEvent } from "../shared/events";
 import { startDragging, watchWindowState, closeCurrent } from "../shared/window";
-import { finishNoteDrag, installNoteDrag } from "../shared/drag";
+import { currentWindowLabel, finishNoteDrag, miniDragImage, setDragData } from "../shared/drag";
+import type { DragItem } from "../shared/drag";
 import { playCheckSound } from "../shared/sound";
 import { clockTime, dueShortLabel, fromDateTimeLocalValue, reminderLabel, toDateTimeLocalValue } from "../shared/format";
 import { mdIsEmpty, mdToHtml, mdToPlain } from "../shared/markdown";
@@ -235,7 +236,7 @@ export async function mount(root: HTMLElement, ctx: { noteId: string }): Promise
     '<div class="xm-note__foot"><span class="xm-note__meta"></span>' +
     (draft.kind === "vault"
       ? ""
-      : '<button class="xm-note__grip" type="button" title="拖到日历或面板" aria-label="拖动便签到日历或面板">⠿</button>') +
+      : '<button class="xm-note__grip" type="button" draggable="true" title="拖到日历或面板" aria-label="拖动便签到日历或面板">⠿</button>') +
     "</div>" +
     '<div class="xm-size-veil" aria-hidden="true"></div>' +
     popHint + menuPopHtml + duePopHtml +
@@ -329,6 +330,9 @@ export async function mount(root: HTMLElement, ctx: { noteId: string }): Promise
   const vaultEl = draft.kind === "vault" ? query<HTMLElement>(root, ".xm-vault") : null;
   const metaEl = query<HTMLElement>(root, ".xm-note__meta");
   const gripEl = root.querySelector<HTMLButtonElement>(".xm-note__grip");
+  if (gripEl) gripEl.draggable = true;
+  let dragOutItem: DragItem | null = null;
+  let dragCancelled = false;
   /** 这次拖出去的内容；松手后请 Rust 判断落在哪个窗口 */
   const toastEl = query<HTMLElement>(root, ".xm-toast");
   const remindPop = query<HTMLElement>(root, '[data-pop="remind"]');
@@ -2294,19 +2298,44 @@ export async function mount(root: HTMLElement, ctx: { noteId: string }): Promise
     void startDragging();
   });
 
-  if (gripEl) installNoteDrag(gripEl, {
-    start() {
-      if (draft.locked) return null;
-      collect();
-      return { element: gripEl, item: {
-        kind: "sticky", id: draft.id, title: draft.title, text: draft.content,
-        color: draft.color, date: null, done: false, source: "",
-      } };
-    },
-    drop({ item }, event) {
-      void finishNoteDrag(item, event).catch((error) => console.warn("拖动便签失败", error));
-    },
+  // 原生 HTML5 拖拽：系统拖影能跟出窗口，不再被 WebView2 的窗口边缘裁掉。
+  if (gripEl) gripEl.addEventListener("dragstart", (event) => {
+    if (draft.locked) {
+      event.preventDefault();
+      return;
+    }
+    collect();
+    const item: DragItem = {
+      kind: "sticky", id: draft.id, title: draft.title, text: draft.content,
+      color: draft.color, date: null, done: false, source: "",
+    };
+    dragOutItem = item;
+    dragCancelled = false;
+    void currentWindowLabel().then((label) => { item.source = label; });
+    const ghost = miniDragImage(item);
+    setDragData(event, item, ghost);
+    window.setTimeout(() => ghost.remove(), 0);
   });
+
+  if (gripEl) gripEl.addEventListener("dragend", () => {
+    const item = dragOutItem;
+    const handled = dragCancelled;
+    dragOutItem = null;
+    dragCancelled = false;
+    if (!item || handled) return;
+    void (async () => {
+      if (!item.source) item.source = await currentWindowLabel();
+      try {
+        await finishNoteDrag(item);
+      } catch (error) {
+        console.warn("拖动便签失败", error);
+      }
+    })();
+  });
+
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && dragOutItem) dragCancelled = true;
+  }, true);
 
   void watchWindowState((state) => {
     // 收起态窗口只有 64px 高，这是折叠形态、不是便签该记住的高度：

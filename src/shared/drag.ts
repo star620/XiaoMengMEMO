@@ -139,7 +139,7 @@ export function setDragData(event: DragEvent, item: DragItem, image?: HTMLElemen
   if (image) data.setDragImage(image, 18, 16);
 }
 
-function miniDragImage(item: DragItem): HTMLElement {
+export function miniDragImage(item: DragItem): HTMLElement {
   const ghost = document.createElement("div");
   ghost.className = "xm-drag-ghost";
   ghost.dataset.color = item.color || "yellow";

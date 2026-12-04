@@ -31,8 +31,8 @@ import { NOTE_COLORS, colorLabel, normalizeNoteColor } from "../shared/colors";
 import type { NoteColor } from "../shared/colors";
 import { hideCurrent } from "../shared/window";
 import { copyText } from "../shared/clipboard";
-import { finishNoteDrag, installNoteDrag } from "../shared/drag";
-import type { NoteDropPayload } from "../shared/drag";
+import { currentWindowLabel, finishNoteDrag, miniDragImage, setDragData } from "../shared/drag";
+import type { DragItem, NoteDropPayload } from "../shared/drag";
 import {
   clockTime,
   fromDateTimeLocalValue,
@@ -340,6 +340,8 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   let notes: Note[] = [];
   /** 刚拖完的那一下 click 要吞掉，否则会顺手把便签打开 */
   let dragEndedAt = 0;
+  let dragItem: DragItem | null = null;
+  let dragCancelled = false;
   /** 过滤后的结果 */
   let views: CardView[] = [];
   /** 键盘选中的下标，-1 表示没有选中 */
@@ -1522,7 +1524,9 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
     card.setAttribute("role", "option");
     card.setAttribute("aria-selected", "false");
     card.dataset.pick = "0";
-    // 多选时整卡点击是勾选，不参与拖拽；随身笔记的口令不往外拖
+    // 原生 HTML5 拖拽：系统拖影能跟出窗口，拖到日历/桌面都不会在窗口边缘被裁掉。
+    // 多选时整卡点击是勾选，不参与拖拽；随身笔记的口令不往外拖。
+    card.draggable = mode === "list" && !multi && view.note.kind !== "vault";
 
     // 多选圆点：只有多选模式才显示（data-multi 在列表容器上），勾选态由 data-pick 驱动
     const pick = document.createElement("span");
@@ -2407,41 +2411,70 @@ export async function mount(root: HTMLElement, _ctx: { noteId: string }): Promis
   }
 
   // ---------- 事件 ----------
-  installNoteDrag(listEl, {
-    start(event) {
-      if (mode !== "list" || multi || !(event.target instanceof Element) ||
-        event.target.closest("button, input, textarea, a")) return null;
-      const card = event.target.closest<HTMLElement>(".xm-card");
-      const note = notes.find((item) => item.id === card?.dataset.id);
-      if (!card || !note || note.kind === "vault") return null;
-      return { element: card, item: {
-        kind: "note",
-        id: note.id,
-        title: toView(note).title,
-        text: note.kind === "todo"
-          ? note.todos.map((todo) => (todo.done ? "[x] " : "[ ] ") + todo.text).join("\n")
-          : note.content,
-        color: note.color,
-        date: null,
-        done: false,
-        source: "",
-      } };
-    },
-    end() {
-      dragEndedAt = Date.now();
-    },
-    drop({ item }, event) {
-      void finishNoteDrag(item, event).then(async (result) => {
+  // 原生 HTML5 拖拽：系统拖影可以跟出窗口；跨窗落点由 Rust 在 dragend 时解析。
+  listEl.addEventListener("dragstart", (event) => {
+    if (mode !== "list" || multi) {
+      event.preventDefault();
+      return;
+    }
+    const target = event.target;
+    if (!(target instanceof Element) || target.closest("button, input, textarea, a")) {
+      event.preventDefault();
+      return;
+    }
+    const card = target.closest<HTMLElement>(".xm-card");
+    const note = notes.find((item) => item.id === card?.dataset.id);
+    if (!card || !note || note.kind === "vault") {
+      event.preventDefault();
+      return;
+    }
+    dragCancelled = false;
+    const item: DragItem = {
+      kind: "note",
+      id: note.id,
+      title: toView(note).title,
+      text: note.kind === "todo"
+        ? note.todos.map((todo) => (todo.done ? "[x] " : "[ ] ") + todo.text).join("\n")
+        : note.content,
+      color: note.color,
+      date: null,
+      done: false,
+      source: "",
+    };
+    dragItem = item;
+    card.classList.add("is-dragging");
+    void currentWindowLabel().then((label) => { item.source = label; });
+    const ghost = miniDragImage(item);
+    setDragData(event, item, ghost);
+    window.setTimeout(() => ghost.remove(), 0);
+  });
+
+  listEl.addEventListener("dragend", () => {
+    const item = dragItem;
+    const handled = dragCancelled;
+    dragItem = null;
+    dragCancelled = false;
+    dragEndedAt = Date.now();
+    listEl.querySelectorAll(".xm-card.is-dragging").forEach((card) => card.classList.remove("is-dragging"));
+    if (!item || handled) return;
+    void (async () => {
+      if (!item.source) item.source = await currentWindowLabel();
+      try {
+        const result = await finishNoteDrag(item);
         if (result.destination !== "desktop") return;
         await api.placeNoteWindow(
           item.id, Math.max(0, result.screenX - 160), Math.max(0, result.screenY - 28),
         );
         showToast("已放到桌面");
-      }).catch((error) => {
+      } catch (error) {
         showToast("拖到桌面失败：" + errorBrief(error), 3200);
-      });
-    },
+      }
+    })();
   });
+
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && dragItem) dragCancelled = true;
+  }, true);
 
   listEl.addEventListener("click", (event) => {
     // 拖拽松手后浏览器还会补一个 click，别把便签顺手打开
